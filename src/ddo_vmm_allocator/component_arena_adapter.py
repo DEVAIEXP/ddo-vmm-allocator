@@ -3,15 +3,17 @@
 No architecture names, parameter CPU cache or Python residency policy. Initial
 scope: disjoint execution units, immutable file-backed parameters, bounded
 device buffers and one compute stream. Legacy Linear attachment is unchanged.
+Unit geometry (flat or nested lists) lives in ``execution_unit_geometry``.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .model_arena_adapter import (
     ModelArenaError, ModelArenaAttachReport, ModelArenaModuleAdapter,
-    ModelArenaWeightStore, NativeExecutionBuffers, _ModuleBinding,
+    ModelArenaWeightStore, NativeExecutionBuffer, NativeExecutionBuffers, _ModuleBinding,
     _TensorBinding, _FileTensorDescriptor, _align_up,
 )
+from .execution_unit_geometry import FLAT_LIST, UnitGeometry, resolve_unit_geometry
 from .tensor_owners import capture_model_tensor_owners
 
 
@@ -23,12 +25,14 @@ class ComponentLayout:
     payload_bytes: int
     buffer_bytes: int
     component_lifetime_parameters: tuple = ()  # group, immutable descriptor
+    geometry: UnitGeometry = UnitGeometry(FLAT_LIST, {}, (), 0)
 
     def snapshot(self):
         result = {"schema_version": 1, "parameter_groups": len(self.parameters),
                 "buffer_groups": sum(group.kind == "buffer" for group in self.groups),
                 "payload_bytes": self.payload_bytes, "buffer_bytes": self.buffer_bytes,
-                "execution_units": len(self.units), "lookahead": False}
+                "execution_units": len(self.units), "lookahead": False,
+                **self.geometry.snapshot()}
         if self.component_lifetime_parameters:
             result.update(component_lifetime_parameter_groups=len(self.component_lifetime_parameters),
                           component_lifetime_parameter_bytes=sum(g.nbytes for g, _ in self.component_lifetime_parameters))
@@ -54,8 +58,12 @@ class ComponentLayout:
 
 
 def discover_component_layout(root, file_slices, *, buffer_limit_bytes, _prepared_groups=None,
-                              _component_lifetime_root_limit_bytes=None):
-    """Preflight before any allocator operation or module mutation."""
+                              _component_lifetime_root_limit_bytes=None, nested_units=True):
+    """Preflight before any allocator operation or module mutation.
+
+    ``nested_units`` permits the structural ``nested_list`` geometry; with it
+    off, or when no unit dominates, the ``flat_list`` layout is used.
+    """
     if type(buffer_limit_bytes) is not int or buffer_limit_bytes < 0:
         raise ValueError("component buffer limit must be a non-negative byte integer")
     if (_component_lifetime_root_limit_bytes is not None
@@ -75,8 +83,7 @@ def discover_component_layout(root, file_slices, *, buffer_limit_bytes, _prepare
         if isinstance(module, torch.nn.ModuleList):
             for index, child in enumerate(module):
                 list_items[f"{path}.{index}" if path else str(index)] = child
-    parameters, units, offset = [], {}, 0
-    buffers = 0
+    candidates, buffers = [], 0
     lifetime, lifetime_bytes = [], 0
     for group in groups:
         source = group.loader_tensor
@@ -94,14 +101,30 @@ def discover_component_layout(root, file_slices, *, buffer_limit_bytes, _prepare
             lifetime.append((group, descriptor))
             lifetime_bytes += group.nbytes
             continue
+        candidates.append((group, descriptor))
+
+    def owner_path(names):
+        return names[0].rsplit(".", 1)[0] if "." in names[0] else ""
+
+    geometry = resolve_unit_geometry(
+        [(index, owner_path(names), group.nbytes)
+         for index, (group, _) in enumerate(candidates) for _, _, names in group.owners],
+        list_items, allow_nested=nested_units)
+    parameters, units, offset = [], {}, 0
+    for group, descriptor in candidates:
+        if all(geometry.unit_by_path[owner_path(names)] is None for _, _, names in group.owners):
+            # Split-parent state is consumed around its children: keep it resident.
+            if type(group.loader_tensor) is not torch.nn.Parameter:
+                raise ValueError("split-parent resident state requires plain parameters")
+            lifetime.append((group, descriptor))
+            continue
+        source = group.loader_tensor
         offset = _align_up(offset, max(source.element_size(), 256))
         position = len(parameters)
         parameters.append((group, offset, descriptor))
         offset += group.nbytes
         for owner, key, names in group.owners:
-            path = names[0].rsplit(".", 1)[0] if "." in names[0] else ""
-            ancestors = [".".join(path.split(".")[:index]) for index in range(1, len(path.split(".")) + 1)]
-            unit = next((parent for parent in ancestors if parent in list_items), path)
+            unit = geometry.unit_by_path[owner_path(names)]
             execution_owner = getattr(owner, "_ddo_execution_module", owner)
             entry = units.setdefault(unit, [list_items.get(unit, execution_owner), []])
             if position not in entry[1]:
@@ -131,7 +154,7 @@ def discover_component_layout(root, file_slices, *, buffer_limit_bytes, _prepare
     units = merged
     return ComponentLayout(groups, tuple(parameters),
                            tuple((name, module, tuple(indices)) for name, (module, indices) in units.items()),
-                           offset, buffers, tuple(lifetime))
+                           offset, buffers, tuple(lifetime), geometry)
 
 
 class ComponentArenaAdapter(ModelArenaModuleAdapter):
@@ -139,6 +162,7 @@ class ComponentArenaAdapter(ModelArenaModuleAdapter):
         super().__init__(store)
         self._ownership_groups = ()
         self._retirement_event = None
+        self._component_lifetime_buffer = None
         self.component_report = {}
 
     def _move_buffer(self, source):
@@ -157,9 +181,43 @@ class ComponentArenaAdapter(ModelArenaModuleAdapter):
         event.record(torch.cuda.current_stream(self.store._device_ordinal))
         return event
 
+    def _make_component_lifetime_buffer(self, size):
+        return NativeExecutionBuffer(self.store, size)
+
     def _publish_component_lifetime_parameters(self, parameters):
-        if parameters:
-            raise ModelArenaError("component-lifetime root state requires an explicit dedicated adapter")
+        """Upload state that stays resident for the whole component lifetime.
+
+        Root state (FP8 route) and split-parent state (``nested_list``
+        geometry) share one native buffer charged against the weight ceiling.
+        """
+        if not parameters:
+            return
+        size = 0
+        bindings = []
+        for group, descriptor in parameters:
+            source = group.loader_tensor
+            owner, key, names = group.owners[0]
+            metadata = _FileTensorDescriptor(group.shape, group.dtype, group.nbytes, source.element_size())
+            bindings.append(_TensorBinding(owner, key, metadata, descriptor, None, 0,
+                                           group.nbytes, label=names[0]))
+            size = _align_up(size, 512) + group.nbytes
+            del source
+        self._component_lifetime_buffer = self._make_component_lifetime_buffer(size)
+        self.store._component_lifetime_buffer = self._component_lifetime_buffer
+        views, ready = self._component_lifetime_buffer.upload(bindings)
+        self.store.wait_for_compute(ready)
+        for (group, _), (_, view) in zip(parameters, views, strict=True):
+            group.publish(view)
+            self.store._source_stats["file_backed_bindings"] += 1
+            self.store._source_stats["file_backed_bytes"] += group.nbytes
+        self.component_report.update(
+            component_lifetime_native_capacity_bytes=self._component_lifetime_buffer.capacity_bytes,
+            component_lifetime_uploads=1)
+
+    def _fence_component_lifetime(self):
+        import torch
+
+        self._component_lifetime_buffer.finish_compute(torch.cuda.current_stream(self.store._device_ordinal))
 
     def attach_component(self, layout):
         self._ownership_groups = layout.groups
@@ -209,6 +267,8 @@ class ComponentArenaAdapter(ModelArenaModuleAdapter):
     def close(self):
         if any(unit.active for unit in self._execution_units):
             raise ModelArenaError("cannot close a component with an active execution unit")
+        if self._component_lifetime_buffer is not None:
+            self._fence_component_lifetime()
         super().close()  # Last upload/compute users and pins must retire first.
         published = [group for group in self._ownership_groups if group.state in ("published", "retiring")]
         if published:
@@ -223,6 +283,41 @@ class ComponentArenaAdapter(ModelArenaModuleAdapter):
                 group.rollback_failed_publication()
         self._ownership_groups = ()
         self._retirement_event = None
+        if self._component_lifetime_buffer is not None:
+            self._component_lifetime_buffer.close()
+            self._component_lifetime_buffer = None
+            self.store._component_lifetime_buffer = None
+
+
+def _component_lifetime_store_kwargs(layout, library, store_kwargs):
+    """Charge page-rounded persistent backing against the existing ceiling."""
+    if not layout.component_lifetime_parameters:
+        return dict(store_kwargs), 0
+    size = 0
+    for group, _ in layout.component_lifetime_parameters:
+        size = _align_up(size, 512) + group.nbytes
+    granularity = library.device_granularity(store_kwargs.get("device_ordinal", 0))
+    requested_page = store_kwargs.get("page_size_bytes", 0)
+    if (type(granularity) is not int or granularity <= 0 or type(requested_page) is not int
+            or requested_page < 0):
+        raise ValueError("component-lifetime state requires a valid native page size")
+    page = _align_up(requested_page or granularity, granularity)
+    charge = _align_up(size, page)
+    ceiling = store_kwargs.get("resident_budget_bytes")
+    if type(ceiling) is not int or ceiling <= charge:
+        raise ValueError("component-lifetime state exceeds the existing weight ceiling")
+    return {**store_kwargs, "resident_budget_bytes": ceiling - charge}, charge
+
+
+def _record_component_lifetime_charge(adapter, layout, report, charge, declared, adjusted):
+    if not charge:
+        return report
+    if adapter._component_lifetime_buffer.capacity_bytes != charge:
+        raise ModelArenaError("component-lifetime capacity differs from its reserved budget charge")
+    adapter.component_report.update(component_lifetime_budget_charge_bytes=charge,
+                                    declared_total_weight_ceiling_bytes=declared,
+                                    arena_weight_ceiling_bytes=adjusted)
+    return replace(report, attached_tensors=report.attached_tensors + len(layout.component_lifetime_parameters))
 
 
 def attach_component_parameters(root, library, *, component_buffer_limit_bytes, **store_kwargs):
@@ -230,10 +325,14 @@ def attach_component_parameters(root, library, *, component_buffer_limit_bytes, 
         raise ValueError("component ownership requires native immutable file transport")
     layout = discover_component_layout(root, store_kwargs.get("file_slices"),
                                        buffer_limit_bytes=component_buffer_limit_bytes)
-    store = ModelArenaWeightStore(library, payload_bytes=layout.payload_bytes, **store_kwargs)
+    adjusted_kwargs, lifetime_charge = _component_lifetime_store_kwargs(layout, library, store_kwargs)
+    store = ModelArenaWeightStore(library, payload_bytes=layout.payload_bytes, **adjusted_kwargs)
     adapter = ComponentArenaAdapter(store)
     try:
-        return adapter.attach_component(layout), store
+        report = adapter.attach_component(layout)
+        return _record_component_lifetime_charge(
+            adapter, layout, report, lifetime_charge, store_kwargs.get("resident_budget_bytes"),
+            adjusted_kwargs["resident_budget_bytes"]), store
     except BaseException as error:
         # Never close backing if alias/event cleanup cannot prove release.
         from .source_cache import _run_cleanup_preserving_error

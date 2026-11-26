@@ -112,6 +112,36 @@ Ceilings never grow automatically. WSL registration constraints are independent
 from storage and GPU residency; WDDM behavior is not emulated on Linux.
 Profiles/reports are consumed through DDO's public interface, not host internals.
 
+## Component execution-unit geometry
+
+Component ownership streams each execution unit through one of two reserved
+execution slots sized by the largest unit, inside the existing weight ceiling.
+Unit size therefore decides how much of a ceiling can hold resident weights.
+`execution_unit_geometry.py` chooses the units from module structure and measured
+parameter bytes, never from class or model names, and the component adapter only
+consumes its result. There are two layouts:
+
+- **`flat_list`** keeps every parameter in its outermost `ModuleList` item, or in
+  its owning module when no list encloses it. Flat stacks, such as the
+  transformer blocks of a DiT, stay on this historical layout because no item
+  dominates the component.
+- **`nested_list`** replaces a dominating unit (above 1/16 of the component's
+  parameter bytes) by its inner `ModuleList` items, repeatedly, when those items
+  hold at least 90% of its bytes. Nested stacks, such as UNet down and up blocks
+  that hold attention and resnet lists, take this layout. Parameters the split
+  parent owns directly, such as the norms and projections used around its
+  children, become component-lifetime resident state, at most 1/16 of the
+  component's bytes in total, charged against the weight ceiling. A split whose
+  parent state is aliased by a child, exceeds that bound or yields fewer than two
+  units is refused, and that unit keeps its flat assignment.
+
+A component whose flat units all stay within the dominance bound keeps its exact
+flat assignment. The FP8 component route keeps `flat_list`. Component reports
+carry `execution_unit_geometry`, `split_units` and `split_parent_resident_bytes`.
+`GEOMETRY_VERSION` changes whenever assignment can change for an unchanged model,
+so measured budgets keyed on geometry can be told apart. Legacy Linear attachment
+keeps its own outermost-item units and is not changed by this geometry.
+
 ## Windows execution-slot pressure during allocator reuse
 
 When execution-backing reclaim is explicitly enabled, the Windows native Torch
