@@ -1058,6 +1058,11 @@ class NativeModelArena:
         )
 
     @property
+    def fault_ceiling(self) -> int:
+        """Current fault ceiling with one native call (``info`` queries five)."""
+        return int(self._owner._library.ddo_vmm_model_arena_fault_ceiling(self._require_handle()))
+
+    @property
     def residency_counters(self) -> dict[str, int]:
         handle = self._require_handle()
         return {

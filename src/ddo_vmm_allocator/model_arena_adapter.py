@@ -1811,10 +1811,19 @@ class ModelArenaModuleAdapter:
             if not event.query():
                 pending.append((event, views))
         self._temporary_lifetimes = pending
+        if not wait:
+            # Unit events are recorded in execution order; stop at the first
+            # one still in flight. Querying every pending event on each unit
+            # entry flushed the Windows (WDDM) command queue thousands of times
+            # per forward. Stopping early can only delay a release, never
+            # release a range whose consumer is still running.
+            while self._pending_unpins and self._pending_unpins[0][0].query():
+                self._release_pending_unpin(0)
+            return
         index = 0
         while index < len(self._pending_unpins):
             event, bindings = self._pending_unpins[index]
-            if wait and not event.query():
+            if not event.query():
                 event.synchronize()
             if event.query():
                 self._release_pending_unpin(index)
@@ -1936,10 +1945,7 @@ class ModelArenaModuleAdapter:
             self.store._runtime_stats["execution_plan_mismatches"] += 1
         if target is None or target.prefetched:
             return
-        if getattr(self.store, "execution_buffer", None) is not None and any(
-            binding.offset + binding.nbytes > self.store.native.info.fault_ceiling
-            for binding in target.tensors
-        ):
+        if getattr(self.store, "execution_buffer", None) is not None and self._exceeds_fault_ceiling(target.tensors):
             if materialize and isinstance(self.store.execution_buffer, NativeExecutionBuffers):
                 # Native acquire rotates to another leased slot. The current
                 # compute slot has its own last-use fence, never overwritten.
@@ -2034,6 +2040,20 @@ class ModelArenaModuleAdapter:
         binding.prefetch_reads = reads
         target.prefetched = False
 
+    def _exceeds_fault_ceiling(self, tensors: list[_TensorBinding]) -> bool:
+        """Whether any range ends above the current fault ceiling.
+
+        One native read per execution-unit entry, compared with the unit's end;
+        reading ``native.info`` per tensor cost five native calls each.
+        """
+        if not tensors:
+            return False
+        native = self.store.native
+        ceiling = getattr(native, "fault_ceiling", None)
+        if ceiling is None:
+            ceiling = native.info.fault_ceiling
+        return max(binding.offset + binding.nbytes for binding in tensors) > ceiling
+
     def _register_execution_unit(self, state: _ModuleBinding) -> None:
         """Attach one hook pair for an execution unit.
 
@@ -2056,10 +2076,9 @@ class ModelArenaModuleAdapter:
             state.temporary_views = None
             state.execution_buffer_active = False
             pinned: list[_TensorBinding] = []
-            if state.execution_buffer_prefetch is not None or (getattr(self.store, "execution_buffer", None) is not None and any(
-                binding.offset + binding.nbytes > self.store.native.info.fault_ceiling
-                for binding in state.tensors
-            )):
+            if state.execution_buffer_prefetch is not None or (
+                    getattr(self.store, "execution_buffer", None) is not None
+                    and self._exceeds_fault_ceiling(state.tensors)):
                 if state.prefetched and state.execution_buffer_prefetch is None:
                     # Pressure may have reduced admission after look-ahead.
                     # Retire its queued upload before releasing destination pins.
@@ -2095,8 +2114,13 @@ class ModelArenaModuleAdapter:
                 else:
                     ready_events = self._fault_execution_unit_with_capacity_retry(state.tensors)
                 pinned = list(state.tensors)
+                waited: set[int] = set()
                 for binding, ready_event in zip(state.tensors, ready_events, strict=True):
-                    self.store.wait_for_compute(ready_event)
+                    # Bindings uploaded together share one token; waiting on it
+                    # again on the same stream adds no ordering, only overhead.
+                    if id(ready_event) not in waited:
+                        waited.add(id(ready_event))
+                        self.store.wait_for_compute(ready_event)
                     if binding.stable.device.type == "cpu":
                         view, buffer = cuda_uint8_tensor_from_address(
                             self.store.address + binding.offset,
