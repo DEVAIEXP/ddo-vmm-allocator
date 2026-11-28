@@ -401,23 +401,50 @@ class _CompletionSet:
 
 
 class NativeExecutionBuffers:
-    """Two native slots, immutable unit layouts and native-owned rotation."""
+    """Two native slots, immutable unit layouts and native-owned rotation.
+
+    A slot remembers which unit's weights it holds. When rotation hands a unit
+    a slot that still holds exactly that unit's completed upload (a module
+    called again over row chunks), the copy is skipped: weights are immutable,
+    the earlier upload was already waited on by compute, and the slot backing
+    stayed pinned. Any upload into the slot, a failed upload, or a native
+    backing reclaim (the reclaim counters change) forgets the content.
+    """
 
     def __init__(self, store, capacity_bytes):
         self.store = store
         self.pool = NativeExecutionPool(store._library, store.native, capacity_bytes, slots=2)
         self.capacity_bytes = self.pool.capacity_bytes * self.pool.slots
         self._layouts = {}
+        self._slot_contents = {}
 
     @property
     def resident_bytes(self):
         return self.pool.resident_bytes
 
-    def upload(self, bindings):
+    def _content(self, labels, stream):
+        # Native reclaim may unmap an idle slot; its counters date the backing.
+        stats = getattr(self.pool, "reclaim_stats", dict)()
+        return labels, getattr(stream, "cuda_stream", stream), stats.get("reclaims", 0), stats.get("recreations", 0)
+
+    def upload(self, bindings, consumer_stream=None):
+        """Lease a slot holding ``bindings``. ``consumer_stream``, the compute
+        stream about to use the lease, enables reuse of a slot whose content
+        that same stream already consumed; without it every lease uploads."""
         slot, arena = self.pool.acquire(self.store._upload_stream)
-        key = (slot, tuple(binding.label for binding in bindings))
+        labels = tuple(binding.label for binding in bindings)
+        key = (slot, labels)
+        layout = self._layouts.get(key)
+        if (consumer_stream is not None and layout is not None
+                and self._slot_contents.get(slot) == self._content(labels, consumer_stream)):
+            size = sum(binding.nbytes for binding in bindings)
+            self.store._runtime_stats["execution_buffer_reuses"] += 1
+            self.store._runtime_stats["execution_buffer_reused_bytes"] += size
+            # The slot's upload was consumed by this compute stream (recorded
+            # in finish_compute after its wait), so stream order covers reuse.
+            return _ExecutionLease(slot, arena, layout[0], None)
+        self._slot_contents.pop(slot, None)
         try:
-            layout = self._layouts.get(key)
             if layout is None:
                 views, copies, offset = [], [], 0
                 address = arena.info.address
@@ -452,9 +479,16 @@ class NativeExecutionBuffers:
             raise
 
     def finish_compute(self, lease, stream):
+        self._slot_contents.pop(lease.slot, None)
         self.pool.release(lease.slot, stream)
+        # Only a lease whose upload a compute stream waited on and consumed
+        # may be reused, and only by that same stream.
+        labels = tuple(binding.label for binding, _view in lease.views)
+        self._slot_contents[lease.slot] = self._content(labels, stream)
 
     def cancel(self, lease):
+        # A cancelled look-ahead was never waited on by compute: never reuse it.
+        self._slot_contents.pop(lease.slot, None)
         self.pool.release(lease.slot, self.store._upload_stream)
 
     def close(self):
@@ -969,6 +1003,28 @@ def _component_output_borrows_weights(output, bindings):
     return False
 
 
+def _unit_parent(state: _ModuleBinding) -> str | None:
+    """The module path that contains an execution unit (its block); ``None``
+    for a state without a module path, which never counts as a repeat."""
+    name = getattr(state, "module_name", None)
+    return None if name is None else name.rpartition(".")[0]
+
+
+def _repeats_in_current_parent(sequence, end: int, state: _ModuleBinding) -> bool:
+    """Whether ``state`` already ran among the trailing units of ``sequence[:end]``
+    that share the parent of ``sequence[end - 1]``: the block in progress."""
+    parent = _unit_parent(sequence[end - 1])
+    if parent is None or _unit_parent(state) != parent:
+        return False
+    for index in range(end - 1, -1, -1):
+        unit = sequence[index]
+        if _unit_parent(unit) != parent:
+            return False
+        if unit is state:
+            return True
+    return False
+
+
 @dataclass
 class _ObservedExecutionQueue:
     """Validated block order for one transformer invocation.
@@ -1017,12 +1073,21 @@ class _ObservedExecutionQueue:
         if state not in self.states:
             return None
         if self.learn and self.recorded is not None:
-            # Learning pass: record, never look ahead. A repeated unit means a
+            # Learning pass: record, never look ahead. A unit running again
+            # within the block in progress (a caller running a block's tail
+            # over row chunks) keeps its position; any other repeat means a
             # dynamic or re-entrant order that is not learned.
+            if self.recorded and _repeats_in_current_parent(self.recorded, len(self.recorded), state):
+                return None
             if any(r is state for r in self.recorded):
                 self.learn_failed = True
             else:
                 self.recorded.append(state)
+            return None
+        if self.valid and self.cursor > 0 and _repeats_in_current_parent(self.states, self.cursor, state):
+            # A unit of the block in progress running again: same position in
+            # the plan, whose look-ahead was already issued. Nothing is
+            # preloaded for it, and the next planned unit is still validated.
             return None
         if not self.valid or self.cursor >= len(self.states) or self.states[self.cursor] is not state:
             self.valid = False
@@ -1143,6 +1208,9 @@ class ModelArenaWeightStore:
             "temporary_bytes": 0,
             "execution_buffer_uploads": 0,
             "execution_buffer_bytes": 0,
+            "execution_buffer_reuses": 0,
+            "execution_buffer_reused_bytes": 0,
+            "execution_unit_reentries": 0,
             "dma_enqueue_seconds": 0,
             "dma_enqueue_bytes": 0,
             "compute_wait_events": 0,
@@ -1777,6 +1845,9 @@ class ModelArenaModuleAdapter:
         self._block_bindings: dict[str, list[_TensorBinding]] = {}
         self._execution_units: list[_ModuleBinding] = []
         self._execution_queue: _ObservedExecutionQueue | None = None
+        # Units entered so far in the block in progress (same parent module),
+        # so one running again keeps the look-ahead already issued.
+        self._block_entered_units: list[_ModuleBinding] = []
 
     def cpu_source_intervals(self) -> dict[str, Any]:
         """Snapshot retained CPU payload ranges without copying or releasing them.
@@ -2069,9 +2140,21 @@ class ModelArenaModuleAdapter:
 
             self._collect_temporary_lifetimes()
             state.active = False
-            if self.store._native_shard_transport is not None and not state.prefetched:
+            if self._block_entered_units and _unit_parent(self._block_entered_units[-1]) == _unit_parent(state):
+                reentry = any(unit is state for unit in self._block_entered_units)
+            else:
+                self._block_entered_units = []
+                reentry = False
+            if not reentry:
+                self._block_entered_units.append(state)
+            if reentry:
+                self.store._runtime_stats["execution_unit_reentries"] += 1
+            if self.store._native_shard_transport is not None and not state.prefetched and not reentry:
                 # A changed execution order must not leave a skipped unit
                 # pinned while the actual consumer tries to obtain capacity.
+                # A unit of the block in progress running again (a block tail
+                # over row chunks) is not a changed order: the following
+                # unit's look-ahead stays valid.
                 self._cancel_gpu_prefetches()
             state.temporary_views = None
             state.execution_buffer_active = False
@@ -2088,7 +2171,11 @@ class ModelArenaModuleAdapter:
                     state.prefetched = False
                 self.store._discard_unused_native_prefetches(state.tensors)
                 lease = state.execution_buffer_prefetch
-                if lease is None:
+                if lease is None and reentry and isinstance(self.store.execution_buffer, NativeExecutionBuffers):
+                    # Only a re-entry may find its own weights still in a slot.
+                    lease = self.store.execution_buffer.upload(
+                        state.tensors, consumer_stream=torch.cuda.current_stream(self.store._device_ordinal))
+                elif lease is None:
                     lease = self.store.execution_buffer.upload(state.tensors)
                 else:
                     self.store._runtime_stats["gpu_prefetch_hits"] += 1
@@ -2460,6 +2547,7 @@ class ModelArenaModuleAdapter:
         def begin_execution_pass(_module: Any, _args: tuple[Any, ...]) -> None:
             assert self._execution_queue is not None
             self._cancel_gpu_prefetches()
+            self._block_entered_units = []
             self._execution_queue.begin_pass()
             self.store._runtime_stats["execution_plan_passes"] += 1
             self.store.capture_windows_memory_sample(

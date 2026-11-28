@@ -142,6 +142,27 @@ carry `execution_unit_geometry`, `split_units` and `split_parent_resident_bytes`
 so measured budgets keyed on geometry can be told apart. Legacy Linear attachment
 keeps its own outermost-item units and is not changed by this geometry.
 
+## Units that run again within their block
+
+A caller may run part of a block several times in one pass, for example a
+feed-forward over row chunks, so the units of one block enter as
+`norm2, ff, norm2, ff, ...`. A unit that already ran among the trailing units
+sharing the parent module path of the last unit (the block in progress) is a
+re-entry, decided from module paths only:
+
+- the observed execution plan stays valid and issues no new look-ahead; the
+  next planned unit is still validated, and a learning pass still learns;
+- the look-ahead already issued for the following unit is not cancelled;
+- with the two native execution slots, a re-entering unit whose consumed
+  weights are still in the slot it is handed reuses them without a copy. Reuse
+  requires that the same compute stream consumed that upload, that no other
+  upload entered the slot, that it was not a cancelled look-ahead, and that the
+  native reclaim counters are unchanged.
+
+A repeat of a unit from an earlier block still invalidates the plan, as before.
+Reports count `execution_unit_reentries`, `execution_buffer_reuses` and
+`execution_buffer_reused_bytes`.
+
 ## Windows execution-slot pressure during allocator reuse
 
 When execution-backing reclaim is explicitly enabled, the Windows native Torch
