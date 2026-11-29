@@ -1025,6 +1025,40 @@ def _repeats_in_current_parent(sequence, end: int, state: _ModuleBinding) -> boo
     return False
 
 
+def _unit_block(state: _ModuleBinding) -> str | None:
+    """The module path of the list item that contains an execution unit, up to
+    its first numeric segment (``transformer_blocks.7`` for
+    ``transformer_blocks.7.attn`` and for a whole-block unit
+    ``transformer_blocks.7``); ``None`` outside a module list."""
+    name = getattr(state, "module_name", None)
+    if name is None:
+        return None
+    parts = name.split(".")
+    for index, part in enumerate(parts):
+        if part.isdigit():
+            return ".".join(parts[: index + 1])
+    return None
+
+
+def _starts_block(sequence, index: int) -> bool:
+    """Whether ``sequence[index]`` is the first unit of its module-list item."""
+    block = _unit_block(sequence[index])
+    return block is not None and (index == 0 or _unit_block(sequence[index - 1]) != block)
+
+
+def _block_skip_target(sequence, cursor: int, state: _ModuleBinding) -> int | None:
+    """The position of ``state`` when it begins a later block and the planned
+    unit at ``cursor`` begins a block too: the caller skipped whole blocks (for
+    example a step cache reusing their update). ``None`` for any other order
+    change, including a jump into the middle of a block or a backward one."""
+    if not _starts_block(sequence, cursor):
+        return None
+    for index in range(cursor + 1, len(sequence)):
+        if sequence[index] is state:
+            return index if _starts_block(sequence, index) else None
+    return None
+
+
 @dataclass
 class _ObservedExecutionQueue:
     """Validated block order for one transformer invocation.
@@ -1045,6 +1079,9 @@ class _ObservedExecutionQueue:
     recorded: list | None = None
     learn_failed: bool = False
     learned: bool = False
+    # Forward jumps over whole blocks accepted by ``consume`` (cumulative).
+    skips: int = 0
+    skipped_units: int = 0
 
     def begin_pass(self) -> None:
         if self.learn:
@@ -1089,6 +1126,14 @@ class _ObservedExecutionQueue:
             # the plan, whose look-ahead was already issued. Nothing is
             # preloaded for it, and the next planned unit is still validated.
             return None
+        if self.valid and self.cursor < len(self.states) and self.states[self.cursor] is not state:
+            target = _block_skip_target(self.states, self.cursor, state)
+            if target is not None:
+                # Whole blocks were skipped (a step cache): resume the plan at
+                # the unit that ran, and keep looking ahead from it.
+                self.skipped_units += target - self.cursor
+                self.skips += 1
+                self.cursor = target
         if not self.valid or self.cursor >= len(self.states) or self.states[self.cursor] is not state:
             self.valid = False
             return None
@@ -1211,6 +1256,8 @@ class ModelArenaWeightStore:
             "execution_buffer_reuses": 0,
             "execution_buffer_reused_bytes": 0,
             "execution_unit_reentries": 0,
+            "execution_block_skips": 0,
+            "execution_skipped_units": 0,
             "dma_enqueue_seconds": 0,
             "dma_enqueue_bytes": 0,
             "compute_wait_events": 0,
@@ -2011,8 +2058,15 @@ class ModelArenaModuleAdapter:
 
         if self._execution_queue is not None and state not in self._execution_queue.states:
             return
-        target = self._execution_queue.consume(state) if self._execution_queue is not None else state.prefetch_next
-        if self._execution_queue is not None and not self._execution_queue.valid:
+        queue = self._execution_queue
+        if queue is not None:
+            skips, skipped_units = queue.skips, queue.skipped_units
+            target = queue.consume(state)
+            self.store._runtime_stats["execution_block_skips"] += queue.skips - skips
+            self.store._runtime_stats["execution_skipped_units"] += queue.skipped_units - skipped_units
+        else:
+            target = state.prefetch_next
+        if queue is not None and not queue.valid:
             self.store._runtime_stats["execution_plan_mismatches"] += 1
         if target is None or target.prefetched:
             return

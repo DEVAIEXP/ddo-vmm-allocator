@@ -163,6 +163,25 @@ A repeat of a unit from an earlier block still invalidates the plan, as before.
 Reports count `execution_unit_reentries`, `execution_buffer_reuses` and
 `execution_buffer_reused_bytes`.
 
+## Blocks skipped within a pass
+
+A caller may skip whole blocks on some passes, for example a step cache that
+reuses a span's update from an earlier denoising step, so the next unit to run
+begins a later block than the plan expects. A unit's block is its module path
+up to the first numeric segment (`transformer_blocks.7` for
+`transformer_blocks.7.attn` and for a whole-block unit `transformer_blocks.7`).
+When the planned unit begins a block and the unit that runs begins a later
+block of the plan:
+
+- the plan stays valid and resumes at the unit that ran, which issues the
+  look-ahead of its successor as usual;
+- the look-ahead already issued for the skipped block's first unit is
+  cancelled, as for any unit that runs without a prefetch.
+
+A jump into the middle of a block, a backward jump and units without a module
+list index still invalidate the plan for the rest of the pass. Reports count
+`execution_block_skips` (jumps) and `execution_skipped_units`.
+
 ## Windows execution-slot pressure during allocator reuse
 
 When execution-backing reclaim is explicitly enabled, the Windows native Torch
