@@ -4,6 +4,10 @@ No architecture names, parameter CPU cache or Python residency policy. Initial
 scope: disjoint execution units, immutable file-backed parameters, bounded
 device buffers and one compute stream. Legacy Linear attachment is unchanged.
 Unit geometry (flat or nested lists) lives in ``execution_unit_geometry``.
+
+Units inside module lists form the observed execution plan with GPU look-ahead,
+the same queue the Linear attachment uses: the order is learned on the first
+pass when some unit is not a whole outermost list item (nested geometry).
 """
 
 from dataclasses import dataclass, replace
@@ -11,9 +15,10 @@ from dataclasses import dataclass, replace
 from .model_arena_adapter import (
     ModelArenaError, ModelArenaAttachReport, ModelArenaModuleAdapter,
     ModelArenaWeightStore, NativeExecutionBuffer, NativeExecutionBuffers, _ModuleBinding,
-    _TensorBinding, _FileTensorDescriptor, _align_up,
+    _ObservedExecutionQueue, _TensorBinding, _FileTensorDescriptor, _align_up, _list_item_path,
+    experimental_execution_unit_level,
 )
-from .execution_unit_geometry import FLAT_LIST, UnitGeometry, resolve_unit_geometry
+from .execution_unit_geometry import BLOCK_CHILD, FLAT_LIST, UnitGeometry, resolve_unit_geometry
 from .tensor_owners import capture_model_tensor_owners
 
 
@@ -26,12 +31,17 @@ class ComponentLayout:
     buffer_bytes: int
     component_lifetime_parameters: tuple = ()  # group, immutable descriptor
     geometry: UnitGeometry = UnitGeometry(FLAT_LIST, {}, (), 0)
+    root: object = None  # the module whose call delimits one execution pass
+
+    def planned_unit_names(self):
+        """Units of the observed execution plan: those inside module lists."""
+        return [name for name, _, _ in self.units if _list_item_path(name) is not None]
 
     def snapshot(self):
         result = {"schema_version": 1, "parameter_groups": len(self.parameters),
                 "buffer_groups": sum(group.kind == "buffer" for group in self.groups),
                 "payload_bytes": self.payload_bytes, "buffer_bytes": self.buffer_bytes,
-                "execution_units": len(self.units), "lookahead": False,
+                "execution_units": len(self.units), "lookahead": bool(self.planned_unit_names()),
                 **self.geometry.snapshot()}
         if self.component_lifetime_parameters:
             result.update(component_lifetime_parameter_groups=len(self.component_lifetime_parameters),
@@ -58,12 +68,18 @@ class ComponentLayout:
 
 
 def discover_component_layout(root, file_slices, *, buffer_limit_bytes, _prepared_groups=None,
-                              _component_lifetime_root_limit_bytes=None, nested_units=True):
+                              _component_lifetime_root_limit_bytes=None, nested_units=True, unit_level=None):
     """Preflight before any allocator operation or module mutation.
 
     ``nested_units`` permits the structural ``nested_list`` geometry; with it
-    off, or when no unit dominates, the ``flat_list`` layout is used.
+    off, or when no unit dominates, the ``flat_list`` layout is used, refined
+    into ``block_child`` units when ``unit_level`` (default: the configured
+    execution-unit level) is ``"block_child"``.
     """
+    if unit_level is None:
+        unit_level = experimental_execution_unit_level()
+    if unit_level not in ("block", "block_child"):
+        raise ValueError(f"unsupported execution unit level {unit_level!r}")
     if type(buffer_limit_bytes) is not int or buffer_limit_bytes < 0:
         raise ValueError("component buffer limit must be a non-negative byte integer")
     if (_component_lifetime_root_limit_bytes is not None
@@ -109,7 +125,8 @@ def discover_component_layout(root, file_slices, *, buffer_limit_bytes, _prepare
     geometry = resolve_unit_geometry(
         [(index, owner_path(names), group.nbytes)
          for index, (group, _) in enumerate(candidates) for _, _, names in group.owners],
-        list_items, allow_nested=nested_units)
+        list_items, allow_nested=nested_units, block_child=unit_level == "block_child")
+    split_items = set(geometry.split_units) if geometry.kind == BLOCK_CHILD else set()
     parameters, units, offset = [], {}, 0
     for group, descriptor in candidates:
         if all(geometry.unit_by_path[owner_path(names)] is None for _, _, names in group.owners):
@@ -125,8 +142,13 @@ def discover_component_layout(root, file_slices, *, buffer_limit_bytes, _prepare
         offset += group.nbytes
         for owner, key, names in group.owners:
             unit = geometry.unit_by_path[owner_path(names)]
-            execution_owner = getattr(owner, "_ddo_execution_module", owner)
-            entry = units.setdefault(unit, [list_items.get(unit, execution_owner), []])
+            if unit in list_items:
+                unit_module = list_items[unit]
+            elif unit.rpartition(".")[0] in split_items:
+                unit_module = modules[unit]  # a direct child of a split block
+            else:
+                unit_module = getattr(owner, "_ddo_execution_module", owner)
+            entry = units.setdefault(unit, [unit_module, []])
             if position not in entry[1]:
                 entry[1].append(position)
     if not parameters:
@@ -154,7 +176,7 @@ def discover_component_layout(root, file_slices, *, buffer_limit_bytes, _prepare
     units = merged
     return ComponentLayout(groups, tuple(parameters),
                            tuple((name, module, tuple(indices)) for name, (module, indices) in units.items()),
-                           offset, buffers, tuple(lifetime), geometry)
+                           offset, buffers, tuple(lifetime), geometry, root)
 
 
 class ComponentArenaAdapter(ModelArenaModuleAdapter):
@@ -247,8 +269,16 @@ class ComponentArenaAdapter(ModelArenaModuleAdapter):
                                    guard_reentry=True)
             self._bindings.append(state)
             self._execution_units.append(state)
+        planned = set(layout.planned_unit_names())
+        if planned:
+            states = [unit for unit in self._execution_units if unit.module_name in planned]
+            for unit in states:
+                unit.planned = True
+            learn = any(_list_item_path(unit.module_name) != unit.module_name for unit in states)
+            self._execution_queue = _ObservedExecutionQueue(states, learn=learn)
+            if layout.root is not None:
+                self._register_execution_pass(layout.root)
         # Geometry only: native slots/admission retain the existing GPU ceiling.
-        # No speculative lookahead in the initial component ownership contract.
         if self.store._streaming_enabled and self.store._native_shard_transport is not None:
             maximum = 0
             for unit in self._execution_units:

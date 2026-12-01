@@ -9,7 +9,7 @@ import torch
 
 from ddo_vmm_allocator.component_arena_adapter import discover_component_layout
 from ddo_vmm_allocator.execution_unit_geometry import (
-    FLAT_LIST, NESTED_LIST, inner_list_unit, outermost_list_unit, resolve_unit_geometry,
+    BLOCK_CHILD, FLAT_LIST, NESTED_LIST, inner_list_unit, outermost_list_unit, resolve_unit_geometry,
 )
 
 D = 16
@@ -179,3 +179,67 @@ def test_direct_root_parameters_are_never_split(nested):
     root.register_parameter("direct", torch.nn.Parameter(torch.ones(4)))
     result = layout(root, nested_units=nested)
     assert unit_names(result) == [""] and result.geometry.kind == FLAT_LIST
+
+
+def test_block_child_level_streams_direct_children_and_keeps_small_ones_resident():
+    root = FlatStack(blocks=20)
+    result = layout(root, unit_level="block_child")
+    assert result.geometry.kind == BLOCK_CHILD
+    assert result.geometry.split_units == tuple(f"transformer_blocks.{i}" for i in range(20))
+    blocks = [f"transformer_blocks.{i}.{child}" for i in range(20) for child in ("attn", "ff")]
+    assert unit_names(result) == ["proj_in", *blocks, "proj_out"]
+    modules = dict(root.named_modules())
+    assert all(module is modules[name] for name, module, _ in result.units)
+    resident = {group.owners[0][2][0] for group, _ in result.component_lifetime_parameters}
+    assert resident == {f"transformer_blocks.{i}.norm.{key}" for i in range(20) for key in ("weight", "bias")}
+    assert result.geometry.split_parent_resident_bytes == sum(
+        group.nbytes for group, _ in result.component_lifetime_parameters)
+    whole = layout(root, unit_level="block")
+    largest = max(unit["execution_slot_payload_bytes"] for unit in result.capacity_snapshot()["units"])
+    assert largest < max(unit["execution_slot_payload_bytes"] for unit in whole.capacity_snapshot()["units"])
+    assert result.snapshot()["execution_unit_geometry"] == BLOCK_CHILD
+    streamed = {id(group) for group, _, _ in result.parameters}
+    lifetime = {id(group) for group, _ in result.component_lifetime_parameters}
+    assert not streamed & lifetime and len(streamed | lifetime) == len(list(root.parameters()))
+
+
+def test_block_child_level_leaves_nested_stacks_to_the_nested_layout():
+    root = NestedStack()
+    assert unit_names(layout(root, unit_level="block_child")) == unit_names(layout(root, unit_level="block"))
+    assert layout(root, unit_level="block_child").geometry.kind == NESTED_LIST
+
+
+def test_block_child_keeps_whole_items_with_list_children_or_one_streamed_child():
+    root = FlatStack(blocks=20)
+    root.transformer_blocks[0].ff = torch.nn.ModuleList([torch.nn.Linear(D, 4 * D), torch.nn.Linear(4 * D, D)])
+    root.transformer_blocks[3].attn = torch.nn.Identity()  # only the feed-forward would stream
+    names = unit_names(layout(root, unit_level="block_child"))
+    assert "transformer_blocks.0" in names  # a child is a module list: no forward to fence
+    assert "transformer_blocks.3" in names  # fewer than two streamed children
+    assert "transformer_blocks.4.attn" in names and "transformer_blocks.4.ff" in names
+
+
+def test_block_child_tensor_shared_between_children_refuses_that_split():
+    root = FlatStack(blocks=20)
+    block = root.transformer_blocks[5]
+    block.attn.to_q.weight = torch.nn.Parameter(torch.zeros(D, D))
+    block.ff[1].weight = torch.nn.Parameter(torch.zeros(D, 4 * D))
+    shared = torch.nn.Parameter(torch.zeros(D))
+    block.attn.to_q.bias = shared
+    block.ff[1].bias = shared
+    names = unit_names(layout(root, unit_level="block_child"))
+    assert "transformer_blocks.5" in names and "transformer_blocks.6.attn" in names
+
+
+def test_block_child_residue_is_bounded():
+    root = FlatStack(blocks=20)
+    for block in root.transformer_blocks:
+        block.register_parameter("table", torch.nn.Parameter(torch.zeros(16 * D, D)))
+    result = layout(root, unit_level="block_child")
+    assert result.geometry.kind == FLAT_LIST
+    assert "transformer_blocks.0" in unit_names(result)
+
+
+def test_unknown_unit_level_is_refused():
+    with pytest.raises(ValueError, match="execution unit level"):
+        layout(FlatStack(blocks=2), unit_level="leaf")

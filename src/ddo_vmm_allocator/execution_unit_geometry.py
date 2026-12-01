@@ -24,18 +24,34 @@ never from class or model names. There are two layouts:
     around its children) cannot stream with any one child, so they become
     component-lifetime resident state within a small bound.
 
-The two layouts share the outermost-item rule; ``nested_list`` only refines
-units the flat rule makes dominating. A component whose flat units all stay
-within the dominance bound keeps its exact flat layout.
+``block_child``
+    With the ``block_child`` execution-unit level, a flat layout (no nested
+    split) is refined once more: every outermost list item is replaced by its
+    direct children, so the two slots fit the largest child (an attention or a
+    feed-forward) instead of a whole block. Children holding a small share of
+    their item, and parameters the item owns directly, become component-lifetime
+    resident state within the same bound as split-parent residue. An item keeps
+    its whole-item unit when a child is itself a module list (it has no forward
+    to fence), when a tensor is shared across children or outside the item, or
+    when fewer than two children would stream.
+
+The layouts share the outermost-item rule; ``nested_list`` and ``block_child``
+only refine it. A component whose flat units all stay within the dominance
+bound keeps its exact flat layout at the ``block`` level.
 """
 
 from dataclasses import dataclass
 
 FLAT_LIST = "flat_list"
 NESTED_LIST = "nested_list"
+BLOCK_CHILD = "block_child"
 # Bumped whenever unit assignment can change for an unchanged model, so that
 # consumers that key measured budgets on unit geometry can tell layouts apart.
-GEOMETRY_VERSION = 2  # 1: flat_list only; 2: adds nested_list
+GEOMETRY_VERSION = 3  # 1: flat_list only; 2: adds nested_list; 3: adds block_child
+# A child below item bytes / SMALL_CHILD_DIVISOR stays resident instead of
+# becoming a unit (norms and similar parameters would otherwise cost one
+# upload and fence each per call).
+SMALL_CHILD_DIVISOR = 64
 
 # A unit dominates the component above payload / DOMINANT_UNIT_DIVISOR.
 DOMINANT_UNIT_DIVISOR = 16
@@ -79,8 +95,8 @@ class UnitGeometry:
                 "split_parent_resident_bytes": self.split_parent_resident_bytes}
 
 
-def resolve_unit_geometry(owners, list_items, *, allow_nested=True):
-    """Choose the flat or nested layout for parameter owners.
+def resolve_unit_geometry(owners, list_items, *, allow_nested=True, block_child=False):
+    """Choose the flat, nested or block-child layout for parameter owners.
 
     ``owners`` holds ``(group_key, path, nbytes)`` per parameter owner, where
     ``path`` is the owning module path and ``group_key`` identifies one tensor
@@ -92,9 +108,58 @@ def resolve_unit_geometry(owners, list_items, *, allow_nested=True):
         group_bytes[key] = nbytes
         group_paths.setdefault(key, set()).add(path)
     unit_by_path = {path: outermost_list_unit(path, list_items) for _, path, _ in owners}
-    if not allow_nested or not group_bytes:
+    if not group_bytes:
         return UnitGeometry(FLAT_LIST, unit_by_path, (), 0)
     total = sum(group_bytes.values())
+    if allow_nested:
+        nested = _nested_geometry(unit_by_path, group_bytes, group_paths, list_items, total)
+        if nested is not None:
+            return nested
+    if block_child:
+        children = _block_child_geometry(unit_by_path, group_bytes, group_paths, list_items, total)
+        if children is not None:
+            return children
+    return UnitGeometry(FLAT_LIST, unit_by_path, (), 0)
+
+
+def _block_child_geometry(unit_by_path, group_bytes, group_paths, list_items, total):
+    """Replace every splittable outermost list item by its direct children."""
+    list_modules = {item.rpartition(".")[0] for item in list_items}
+    refined, split, resident = dict(unit_by_path), [], 0
+    for item in dict.fromkeys(unit for unit in unit_by_path.values() if unit in list_items):
+        inside = [path for path, unit in unit_by_path.items() if unit == item]
+        child_of = {path: None if path == item else f"{item}.{path[len(item) + 1:].split('.')[0]}"
+                    for path in inside}
+        if any(child in list_modules for child in child_of.values() if child is not None):
+            continue
+        child_bytes, item_bytes, shared = {}, 0, False
+        for key, paths in group_paths.items():
+            if not any(path in child_of for path in paths):
+                continue
+            members = {child_of.get(path, "<outside>") for path in paths}
+            if len(members) > 1:
+                shared = True
+                break
+            (child,) = members
+            child_bytes[child] = child_bytes.get(child, 0) + group_bytes[key]
+            item_bytes += group_bytes[key]
+        if shared:
+            continue
+        streamed = {child for child, size in child_bytes.items()
+                    if child is not None and size * SMALL_CHILD_DIVISOR >= item_bytes}
+        if len(streamed) < 2:
+            continue
+        for path in inside:
+            refined[path] = child_of[path] if child_of[path] in streamed else None
+        resident += item_bytes - sum(child_bytes[child] for child in streamed)
+        split.append(item)
+    if not split or resident * SPLIT_PARENT_RESIDENT_DIVISOR > total:
+        return None
+    return UnitGeometry(BLOCK_CHILD, refined, tuple(split), resident)
+
+
+def _nested_geometry(unit_by_path, group_bytes, group_paths, list_items, total):
+    """Split dominating units into inner list items, or ``None`` when none splits."""
 
     def unit_bytes(assignment):
         members = {}
@@ -136,5 +201,5 @@ def resolve_unit_geometry(owners, list_items, *, allow_nested=True):
         unit_by_path, resident = refined, resident + residue
         split.append(unit)
     if not split:
-        return UnitGeometry(FLAT_LIST, unit_by_path, (), 0)
+        return None
     return UnitGeometry(NESTED_LIST, unit_by_path, tuple(split), resident)

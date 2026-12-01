@@ -972,6 +972,10 @@ class _ModuleBinding:
     execution_buffer_prefetch: Any | None = None
     prefetch_cancelled_bindings: int = 0
     guard_reentry: bool = False
+    # Member of the observed execution plan. Units outside it (embeddings,
+    # projections, final norms) run between planned units without changing
+    # the plan's order, so they keep pending look-ahead.
+    planned: bool = False
 
 
 def _component_output_borrows_weights(output, bindings):
@@ -1030,7 +1034,11 @@ def _unit_block(state: _ModuleBinding) -> str | None:
     its first numeric segment (``transformer_blocks.7`` for
     ``transformer_blocks.7.attn`` and for a whole-block unit
     ``transformer_blocks.7``); ``None`` outside a module list."""
-    name = getattr(state, "module_name", None)
+    return _list_item_path(getattr(state, "module_name", None))
+
+
+def _list_item_path(name: str | None) -> str | None:
+    """``_unit_block`` for a module path."""
     if name is None:
         return None
     parts = name.split(".")
@@ -1103,12 +1111,23 @@ class _ObservedExecutionQueue:
         self.cursor = 0
         self.valid = True
 
+    def _starts_unbounded_pass(self, state: _ModuleBinding) -> bool:
+        if self.learn:
+            recorded = self.recorded
+            return recorded is None or (len(recorded) == len(self.states) and recorded[0] is state)
+        return self.valid and self.cursor == len(self.states) and self.states[0] is state
+
     def consume(self, state: _ModuleBinding) -> _ModuleBinding | None:
         # Auxiliary modules may execute before/between transformer blocks.
         # They are not part of this queue and must not invalidate the observed
         # block sequence merely by having their own hook.
         if state not in self.states:
             return None
+        if self._starts_unbounded_pass(state):
+            # The owner exposes no enclosing call (a VAE entered through
+            # ``decode``): the first planned unit after a complete pass, or the
+            # first unit of the learning plan, begins the next pass.
+            self.begin_pass()
         if self.learn and self.recorded is not None:
             # Learning pass: record, never look ahead. A unit running again
             # within the block in progress (a caller running a block's tail
@@ -2029,8 +2048,14 @@ class ModelArenaModuleAdapter:
                         f"unit={bindings[0].label if bindings else '<empty>'} reason={error!r}",
                         flush=True,
                     )
-                if not self._retire_oldest_pending_unpin():
-                    raise
+                if self._retire_oldest_pending_unpin():
+                    continue
+                if any(state.prefetched for state in self._execution_units):
+                    # The consumer outranks speculation: release look-ahead
+                    # kept across a unit outside the plan, then retry once.
+                    self._cancel_gpu_prefetches()
+                    continue
+                raise
 
     def _cancel_gpu_prefetches(self) -> None:
         """Release abandoned look-ahead only after its upload has completed."""
@@ -2179,6 +2204,29 @@ class ModelArenaModuleAdapter:
             ceiling = native.info.fault_ceiling
         return max(binding.offset + binding.nbytes for binding in tensors) > ceiling
 
+    def _register_execution_pass(self, root: Any) -> None:
+        """Delimit one invocation of ``root``: the execution plan restarts and
+        abandoned look-ahead is released at both boundaries."""
+
+        def begin_execution_pass(_module: Any, _args: tuple[Any, ...]) -> None:
+            assert self._execution_queue is not None
+            self._cancel_gpu_prefetches()
+            self._block_entered_units = []
+            self._execution_queue.begin_pass()
+            self.store._runtime_stats["execution_plan_passes"] += 1
+            self.store.capture_windows_memory_sample(
+                f"denoise_pass_{self.store._runtime_stats['execution_plan_passes']}_before"
+            )
+
+        def end_execution_pass(_module: Any, _args: tuple[Any, ...], _output: Any) -> None:
+            self._cancel_gpu_prefetches()
+            self.store.capture_windows_memory_sample(
+                f"denoise_pass_{self.store._runtime_stats['execution_plan_passes']}_after"
+            )
+
+        self._handles.append(root.register_forward_pre_hook(begin_execution_pass))
+        self._handles.append(root.register_forward_hook(end_execution_pass, always_call=True))
+
     def _register_execution_unit(self, state: _ModuleBinding) -> None:
         """Attach one hook pair for an execution unit.
 
@@ -2203,9 +2251,12 @@ class ModelArenaModuleAdapter:
                 self._block_entered_units.append(state)
             if reentry:
                 self.store._runtime_stats["execution_unit_reentries"] += 1
-            if self.store._native_shard_transport is not None and not state.prefetched and not reentry:
+            if (self.store._native_shard_transport is not None and not state.prefetched and not reentry
+                    and state.planned):
                 # A changed execution order must not leave a skipped unit
                 # pinned while the actual consumer tries to obtain capacity.
+                # A unit outside the plan does not change its order; if it
+                # lacks capacity, the fault retry releases look-ahead.
                 # A unit of the block in progress running again (a block tail
                 # over row chunks) is not a changed order: the following
                 # unit's look-ahead stays valid.
@@ -2576,6 +2627,8 @@ class ModelArenaModuleAdapter:
                 continue
             self._execution_units.append(module_binding)
         block_units = self._execution_units[: len(unit_modules)]
+        for unit in block_units:
+            unit.planned = True
         for current, following in pairwise(block_units):
             current.prefetch_next = following
         # Learn the call order only when some unit is a sub-block. When every
@@ -2598,24 +2651,7 @@ class ModelArenaModuleAdapter:
                 buffer = NativeExecutionBuffers(self.store, maximum)
                 self.store.execution_buffer = buffer
 
-        def begin_execution_pass(_module: Any, _args: tuple[Any, ...]) -> None:
-            assert self._execution_queue is not None
-            self._cancel_gpu_prefetches()
-            self._block_entered_units = []
-            self._execution_queue.begin_pass()
-            self.store._runtime_stats["execution_plan_passes"] += 1
-            self.store.capture_windows_memory_sample(
-                f"denoise_pass_{self.store._runtime_stats['execution_plan_passes']}_before"
-            )
-
-        def end_execution_pass(_module: Any, _args: tuple[Any, ...], _output: Any) -> None:
-            self._cancel_gpu_prefetches()
-            self.store.capture_windows_memory_sample(
-                f"denoise_pass_{self.store._runtime_stats['execution_plan_passes']}_after"
-            )
-
-        self._handles.append(root.register_forward_pre_hook(begin_execution_pass))
-        self._handles.append(root.register_forward_hook(end_execution_pass, always_call=True))
+        self._register_execution_pass(root)
         for execution_unit in self._execution_units:
             self._register_execution_unit(execution_unit)
 

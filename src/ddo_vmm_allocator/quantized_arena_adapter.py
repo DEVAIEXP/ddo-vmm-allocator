@@ -110,7 +110,10 @@ def discover_float8_component_layout(root, file_slices, *, buffer_limit_bytes=10
     layout = discover_component_layout(root, file_slices, buffer_limit_bytes=buffer_limit_bytes,
                                        _prepared_groups=tuple(groups),
                                        _component_lifetime_root_limit_bytes=buffer_limit_bytes,
-                                       nested_units=False)
+                                       nested_units=False,
+                                       # Whole-block units until composite payloads are gated at
+                                       # child level (single-path plan, stage 3).
+                                       unit_level="block")
     return layout, tuple(composites)
 
 
