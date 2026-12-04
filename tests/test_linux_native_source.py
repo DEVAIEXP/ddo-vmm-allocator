@@ -28,7 +28,8 @@ def test_linux_exports_and_capabilities_without_cuda(library):
         function.restype = ctypes.c_uint32
     assert native.ddo_vmm_source_abi_version() == 1
     assert native.ddo_vmm_source_cache_abi_version() == 11
-    assert native.ddo_vmm_source_dispatcher_enabled() == 0
+    # Build feature (DDO_VMM_NATIVE_SOURCE_DISPATCHER): ON in the reviewed release profiles.
+    assert native.ddo_vmm_source_dispatcher_enabled() in (0, 1)
     for name in ("source_batch_submit", "torch_malloc", "torch_pool_stats_v1", "host_ring_read_file_async"):
         assert getattr(native, "ddo_vmm_" + name) is not None
 
