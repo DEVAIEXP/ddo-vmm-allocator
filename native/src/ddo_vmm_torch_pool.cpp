@@ -926,8 +926,35 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
         timing_counters.add(op, now - tier_started); tier_started = now;
     };
 #endif
+    // Diagnostic observation only (no policy input), complementing the timing
+    // counters' first-refusal/unsatisfied memory records: device free memory just
+    // before the single retry and the retry placement versus the refused lease.
+    // Printed under the capacity-report rule (failure, or recovery warnings enabled).
+    auto device_free = [&]() -> uint64_t {
+        size_t free_bytes = 0, total_bytes = 0;
+        return cuMemGetInfo(&free_bytes, &total_bytes) == CUDA_SUCCESS ? free_bytes : unobserved;
+    };
+    uint64_t free_retry = unobserved;
+    struct RetryPlacement {
+        bool observed = false, same_owner = false;
+        uint64_t offset = unobserved, size = unobserved, missing = unobserved, unit_index = unobserved,
+            operation = unobserved, status = unobserved;
+    } retry_placement;
     auto finish = [&](uint64_t termination, void* pointer = nullptr) {
         r.termination = termination; publish_capacity_report(r);
+        if (show_capacity_report(termination == term_satisfied)) {
+            auto v = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+            const auto& p = retry_placement;
+            std::fprintf(stderr, "DDO segmented capacity placement: free_before_retry=%llu refused_shared=%d refused_offset=%llu refused_size=%llu refused_missing=%llu"
+                " refused_unit=%llu retry_refused=%d retry_same_owner=%d retry_offset=%llu retry_size=%llu"
+                " retry_missing=%llu retry_unit=%llu retry_operation=%llu retry_status=%llu (unobserved=%llu)\n",
+                v(free_retry), refused.owner->shared ? 1 : 0,
+                v(refused.lease_offset), v(refused.lease_size), v(refused.refusal.missing),
+                v(refused.refusal.unit == SIZE_MAX ? unobserved : refused.refusal.unit),
+                p.observed ? 1 : 0, p.same_owner ? 1 : 0, v(p.offset), v(p.size), v(p.missing), v(p.unit_index),
+                v(p.operation), v(p.status), v(unobserved));
+            std::fflush(stderr);
+        }
 #ifdef DDO_VMM_TIMING_COUNTERS
         if (termination != term_satisfied) record_windows_memory(device, true, termination);
 #endif
@@ -1080,12 +1107,23 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
     TimingScope retry_timing(TimingOp::transaction_retry, bytes);
 #endif
     capacity_transaction_active = true; retry_rollback_retained = false;
+    free_retry = device_free();
     void* pointer = nullptr;
     try { pointer = retry(); } catch (...) { capacity_transaction_active = false; throw; }
     capacity_transaction_active = false;
     if (pointer) { r.retry_status = 1; return finish(term_satisfied, pointer); }
     r.retry_status = 2;
     const bool capacity = pending_capacity_refusal.pending;
+    if (capacity) {
+        const auto& retry_refusal = pending_capacity_refusal;
+        retry_placement.observed = true;
+        retry_placement.same_owner = retry_refusal.owner == refused.owner;
+        retry_placement.offset = retry_refusal.lease_offset; retry_placement.size = retry_refusal.lease_size;
+        retry_placement.missing = retry_refusal.refusal.missing;
+        if (retry_refusal.refusal.unit != SIZE_MAX) retry_placement.unit_index = retry_refusal.refusal.unit;
+        retry_placement.operation = static_cast<uint64_t>(retry_refusal.refusal.operation);
+        retry_placement.status = status_value(retry_refusal.refusal.status);
+    }
     pending_capacity_refusal = {};
     if (retry_rollback_retained) return finish(term_rollback_retained);
     if (!capacity) return finish(term_driver_error);

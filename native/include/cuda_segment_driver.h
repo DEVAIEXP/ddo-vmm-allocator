@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include "ddo_vmm_access_recovery.h"
+#include "ddo_vmm_recovery_warnings.h"
 #ifdef DDO_VMM_TIMING_COUNTERS
 #include "ddo_vmm_timing_counters.h"
 #define DDO_SEGMENT_TIMED(op, bytes, expr) \
@@ -31,6 +32,11 @@ private:
         if (result != CUDA_SUCCESS) {
             // Preserve the original call result before rollback or observation.
             // This path performs no CUDA query, allocation, synchronization or retry.
+            // A capacity refusal is normally recovered by the pool and summarized by
+            // the capacity transaction report, so its per-call line is a recovery
+            // warning. Any other Driver failure is always printed.
+            if (result == CUDA_ERROR_OUT_OF_MEMORY && !ddo_vmm_detail::show_recovery_warnings())
+                return static_cast<int>(result);
             std::fprintf(stderr, "DDO segmented Driver refusal: operation=%s status=%d device=%d address=%llu bytes=%llu handle=%llu\n",
                 operation, static_cast<int>(result), device_,
                 static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes),

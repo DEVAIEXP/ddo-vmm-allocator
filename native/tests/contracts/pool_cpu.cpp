@@ -69,6 +69,9 @@ CUresult CUDAAPI cuCtxSynchronize() {
     if (fixture_barrier_callback) { auto callback=std::move(fixture_barrier_callback); callback(); }
     return fixture_barrier_status;
 }
+// Device memory query double: unavailable, so diagnostic free-memory fields stay
+// unobserved and no fixture decision depends on them.
+CUresult CUDAAPI cuMemGetInfo(size_t*, size_t*) { return CUDA_ERROR_NOT_SUPPORTED; }
 CUresult CUDAAPI cuStreamWaitEvent(CUstream, CUevent, unsigned int) {
     return dependency_failure ? CUDA_ERROR_INVALID_CONTEXT : CUDA_SUCCESS;
 }
