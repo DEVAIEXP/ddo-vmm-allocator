@@ -113,13 +113,6 @@ def test_observed_execution_queue_ignores_auxiliary_units() -> None:
     assert queue.valid
 
 
-def test_execution_order_uses_the_numeric_module_suffix() -> None:
-    """Look-ahead must follow runtime block order past a two-digit index."""
-
-    from ddo_vmm_allocator.model_arena_adapter import _execution_order_key
-
-    names = ["blocks.10", "blocks.2", "blocks.1", "blocks.0"]
-    assert sorted(names, key=_execution_order_key) == ["blocks.0", "blocks.1", "blocks.2", "blocks.10"]
 
 
 def _library_path() -> Path:
@@ -129,182 +122,14 @@ def _library_path() -> Path:
     return Path(__file__).parents[1] / "build" / "Release" / "ddo_vmm.dll"
 
 
-def test_prefetch_observes_native_signatures_without_residency_policy():
-    from ddo_vmm_allocator.model_arena_adapter import ModelArenaModuleAdapter, _ModuleBinding
-
-    resident = SimpleNamespace(file_slice=True, native_prefetch_ticket=None, signature=11, offset=0, nbytes=4)
-    evicted = SimpleNamespace(file_slice=True, native_prefetch_ticket=None, signature=12, offset=4, nbytes=4)
-    reads = []
-    transport = SimpleNamespace(size_bytes=8, begin_read=lambda batch: reads.append(batch) or "ticket")
-    store = SimpleNamespace(
-        _native_shard_transport=transport,
-        native=SimpleNamespace(peek_range_signature=lambda offset, size: 11 if offset == 0 else None),
-        _runtime_stats=dict(prefetch_attempts=0, prefetch_skips=0, prefetch_resident_skips=0),
-    )
-    adapter = ModelArenaModuleAdapter(store)
-    target = _ModuleBinding("blocks.1", None, [resident, evicted], {})
-    state = _ModuleBinding("blocks.0", None, [], {}, prefetch_next=target)
-    adapter._prefetch_next_unit(state)
-    assert reads == [[evicted]]
-    assert resident.native_prefetch_ticket is None
-    assert evicted.native_prefetch_ticket == "ticket"
-    assert store._runtime_stats["prefetch_resident_skips"] == 1
 
 
-@pytest.mark.vmm
-def test_two_layer_adapter_preserves_forward() -> None:
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device unavailable")
-    library_path = _library_path()
-    if not library_path.exists():
-        pytest.skip(f"VMM library unavailable: {library_path}")
-
-    from ddo_vmm_allocator.native import load_native_vmm
-    from ddo_vmm_allocator.torch_module_adapter import VmmModuleAdapter
-    from ddo_vmm_allocator.weight_arena import VmmWeightArena
-
-    model = torch.nn.Sequential(
-        torch.nn.Linear(64, 64, bias=False),
-        torch.nn.Linear(64, 64, bias=False),
-    ).to(device="cuda", dtype=torch.bfloat16)
-    arena = VmmWeightArena(load_native_vmm(library_path), resident_budget_bytes=8 * 2**20)
-    adapter = VmmModuleAdapter(arena)
-    adapter.attach_module_parameters(model[0], "layer0")
-    adapter.attach_module_parameters(model[1], "layer1")
-    for _ in range(2):
-        result = model(torch.randn(1, 64, device="cuda", dtype=torch.bfloat16))
-        torch.cuda.synchronize()
-        assert result.shape == (1, 64)
-        assert torch.isfinite(result).all()
-        arena.collect_completed_events(wait=True)
-    adapter.close()
-    arena.close()
 
 
-@pytest.mark.vmm
-def test_guarded_materialization_uses_stream_safe_temporary() -> None:
-    """A denied VMM commit must use ordinary CUDA storage without unmapping live views."""
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device unavailable")
-    library_path = _library_path()
-    if not library_path.exists():
-        pytest.skip(f"VMM library unavailable: {library_path}")
-
-    from ddo_vmm_allocator.native import load_native_vmm
-    from ddo_vmm_allocator.torch_module_adapter import VmmModuleAdapter
-    from ddo_vmm_allocator.weight_arena import VmmWeightArena
-
-    model = torch.nn.Sequential(
-        torch.nn.Linear(64, 64, bias=False),
-        torch.nn.Linear(64, 64, bias=False),
-    ).to(device="cuda", dtype=torch.bfloat16)
-    native = load_native_vmm(library_path)
-    arena = VmmWeightArena(native, resident_budget_bytes=8 * 2**20)
-    adapter = VmmModuleAdapter(arena)
-    adapter.attach_module_tree(model, r"^(0|1)$")
-    try:
-        value = torch.randn(1, 64, device="cuda", dtype=torch.bfloat16)
-        first = model(value)
-        torch.cuda.synchronize()
-        assert torch.isfinite(first).all()
-        arena.collect_completed_events(wait=True)
-        arena.evict_unpinned()
-        native.set_dxgi_budget_guard(device_ordinal=0, local_reserve_bytes=64 * 2**30)
-        arena.reset_runtime_stats()
-        second = model(value)
-        torch.cuda.synchronize()
-        assert torch.isfinite(second).all()
-        assert arena.runtime_stats()["temporary_groups"] >= 1
-    finally:
-        native.set_dxgi_budget_guard(device_ordinal=0)
-        adapter.close()
-        arena.close()
 
 
-@pytest.mark.vmm
-def test_host_backing_exposes_cuda_tensor_view() -> None:
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device unavailable")
-    library_path = _library_path()
-    if not library_path.exists():
-        pytest.skip(f"VMM library unavailable: {library_path}")
-
-    from ddo_vmm_allocator.native import load_native_vmm
-    from ddo_vmm_allocator.tensor_view import PersistentVmmTensorView
-
-    library = load_native_vmm(library_path)
-    region = library.create_region(2 * 2**20, backing="host")
-    try:
-        view = PersistentVmmTensorView.create(region)
-        assert view.tensor.device.type == "cuda"
-        assert view.tensor.data_ptr() == region.info.address
-        view.tensor[:16] = 7
-        torch.cuda.synchronize()
-        assert torch.equal(view.tensor[:16].cpu(), torch.full((16,), 7, dtype=torch.uint8))
-    finally:
-        region.close()
 
 
-@pytest.mark.vmm
-def test_model_arena_file_backed_binding_stages_without_retaining_weight_tensor(tmp_path: Path) -> None:
-    """A shard-backed binding must reload through bounded staging, not its CPU weight."""
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device unavailable")
-    library_path = _library_path()
-    if not library_path.exists():
-        pytest.skip(f"VMM library unavailable: {library_path}")
-
-    from ddo_vmm_allocator.model_arena_adapter import attach_model_linear_modules
-    from ddo_vmm_allocator.native import load_native_vmm
-
-    from diffusers_dynamic_offloader.vmm_weight_store import (
-        PinnedStagingPool,
-        SafetensorFileSlice,
-        SafetensorSliceRegistry,
-    )
-
-    model = torch.nn.Linear(8, 8).eval()
-    weight = model.weight.detach()
-    bias = model.bias.detach()
-    payload = weight.view(torch.uint8).numpy().tobytes() + bias.view(torch.uint8).numpy().tobytes()
-    shard = tmp_path / "weights.bin"
-    shard.write_bytes(payload)
-    slices = SafetensorSliceRegistry()
-    assert slices.bind(weight, SafetensorFileSlice(shard, 0, weight.numel() * weight.element_size()))
-    assert slices.bind(
-        bias,
-        SafetensorFileSlice(shard, weight.numel() * weight.element_size(), bias.numel() * bias.element_size()),
-    )
-    staging = PinnedStagingPool(2 * 2**20)
-    store = None
-    adapter = None
-    try:
-        _report, store = attach_model_linear_modules(
-            model,
-            load_native_vmm(library_path),
-            module_pattern=r"^$",
-            resident_budget_bytes=None,
-            staging_pool=staging,
-            file_slices=slices,
-        )
-        adapter = _report.adapter
-        result = model(torch.randn(2, 8, device="cuda"))
-        torch.cuda.synchronize()
-        assert torch.isfinite(result).all()
-        stats = store.runtime_stats()
-        assert stats["file_backed_bindings"] == 2
-        assert stats["cpu_source_bindings"] == 0
-        assert stats["file_uploads"] == 2
-    finally:
-        if adapter is not None:
-            adapter.close()
-        if store is not None:
-            store.close()
-        staging.close()
 
 
 @pytest.mark.vmm
@@ -317,7 +142,7 @@ def test_model_arena_file_backed_binding_uses_native_shard_transport(tmp_path: P
     if not library_path.exists():
         pytest.skip(f"VMM library unavailable: {library_path}")
 
-    from ddo_vmm_allocator.model_arena_adapter import attach_model_linear_modules
+    from ddo_vmm_allocator.component_arena_adapter import attach_vmm_fast
     from ddo_vmm_allocator.native import load_native_vmm
     from diffusers_dynamic_offloader.vmm_weight_store import SafetensorFileSlice, SafetensorSliceRegistry
 
@@ -335,7 +160,7 @@ def test_model_arena_file_backed_binding_uses_native_shard_transport(tmp_path: P
     store = None
     adapter = None
     try:
-        report, store = attach_model_linear_modules(
+        report, store = attach_vmm_fast(
             model,
             load_native_vmm(library_path),
             module_pattern=r"^$",
@@ -368,7 +193,7 @@ def test_native_shard_transport_segments_one_large_file_binding(tmp_path: Path) 
     if not library_path.exists():
         pytest.skip(f"VMM library unavailable: {library_path}")
 
-    from ddo_vmm_allocator.model_arena_adapter import attach_model_linear_modules
+    from ddo_vmm_allocator.component_arena_adapter import attach_vmm_fast
     from ddo_vmm_allocator.native import load_native_vmm
     from diffusers_dynamic_offloader.vmm_weight_store import SafetensorFileSlice, SafetensorSliceRegistry
 
@@ -385,7 +210,7 @@ def test_native_shard_transport_segments_one_large_file_binding(tmp_path: Path) 
     store = None
     adapter = None
     try:
-        report, store = attach_model_linear_modules(
+        report, store = attach_vmm_fast(
             model,
             load_native_vmm(library_path),
             module_pattern=r"^$",
@@ -420,7 +245,7 @@ def test_native_source_cache_adapter_reuses_weight_and_bypasses_bias(tmp_path: P
     if not library_path.exists():
         pytest.skip(f"VMM library unavailable: {library_path}")
 
-    from ddo_vmm_allocator.model_arena_adapter import attach_model_linear_modules
+    from ddo_vmm_allocator.component_arena_adapter import attach_vmm_fast
     from ddo_vmm_allocator.native import load_native_vmm
     from diffusers_dynamic_offloader.vmm_weight_store import SafetensorFileSlice, SafetensorSliceRegistry
 
@@ -437,7 +262,7 @@ def test_native_source_cache_adapter_reuses_weight_and_bypasses_bias(tmp_path: P
     assert slices.bind(bias, SafetensorFileSlice(shard, weight_bytes, bias_bytes))
     store = adapter = None
     try:
-        report, store = attach_model_linear_modules(
+        report, store = attach_vmm_fast(
             model, load_native_vmm(library_path), module_pattern=r"^$",
             resident_budget_bytes=2 * 2**20, file_slices=slices,
             native_transport_slot_size_bytes=2 * 2**20, native_transport_slots=1,

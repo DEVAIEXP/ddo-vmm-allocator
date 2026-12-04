@@ -11,6 +11,7 @@ from ddo_vmm_allocator.model_arena_adapter import (
     ModelArenaWeightStore,
     _ModuleBinding,
     _NativeShardTransport,
+    _ObservedExecutionQueue,
 )
 from ddo_vmm_allocator.source import NativeSourceError
 
@@ -86,7 +87,8 @@ def make_adapter(monkeypatch, *, capacity_denied=False):
         module.register_forward_hook(lambda m, args, out: trace.append("compute_enqueue"))
         binding = SimpleNamespace(label=name, stable=SimpleNamespace(device=SimpleNamespace(type="cuda")))
         states.append(_ModuleBinding(name, module, [binding], {}))
-    states[0].prefetch_next = states[1]
+    adapter._execution_queue = _ObservedExecutionQueue(states)
+    adapter._execution_queue.begin_pass()
     adapter._execution_units = states
     for state in states:
         adapter._register_execution_unit(state)

@@ -90,82 +90,10 @@ def test_one_range_larger_than_the_ring_progresses_through_bounded_tickets():
     assert not transport._pending
 
 
-def test_speculative_ticket_rejects_excess_windows_before_any_read():
-    transport = _transport(b"abcdWXYZ", window_bytes=16, slots=1)
-    with pytest.raises(ModelArenaError, match="ring window count"):
-        transport.begin_read([_binding(0, 4, 0), _binding(4, 4, 8)])
-    assert not transport.ring.reads
 
 
-@pytest.mark.parametrize("cancel", [False, True], ids=["consume", "cancel"])
-def test_cache_prefetch_owns_hit_and_bypass_without_duplicate_read(monkeypatch, cancel):
-    import torch
-
-    payload = b"abcdWXYZ"
-    calls = []
-    transport = _transport(payload, window_bytes=4, slots=2)
-
-    class SourceTicket:
-        def copy_to_arena_async(self, arena, offset, stream):
-            calls.append("dma")
-            arena[offset:offset + 4] = payload[:4]
-
-        def close(self):
-            calls.append("close")
-
-    def request(source, offset, size):
-        calls.append(("request", offset, size))
-        return SourceTicket() if offset == 0 else None
-
-    class Event:
-        def __init__(self, **kwargs):
-            pass
-
-        def record(self, stream):
-            calls.append("event")
-
-    monkeypatch.setattr(torch.cuda, "Event", Event)
-    transport.cache = SimpleNamespace(model_windows=True, slot_bytes=4, request=request)
-    transport._source = lambda path: path
-    transport.reap_cache_dma = lambda: None
-    ticket = transport.begin_read([_binding(0, 4, 0), _binding(4, 4, 4)])
-    assert transport.ticket_active(ticket)
-    assert calls == [("request", 0, 4), ("request", 4, 4)]
-    assert transport.ring.reads == [(0, 4, 4)]  # No ring reread of cache hit.
-    assert not transport._cache_dma_tickets  # Never poll an unsubmitted DMA.
-    if cancel:
-        transport.discard_ticket(ticket)
-        assert calls[-1] == "close"
-        assert not transport.ring.batches
-    else:
-        arena = bytearray(8)
-        transport.upload_ticket(ticket, arena, "upload")
-        assert arena == payload
-        assert calls[-2:] == ["dma", "event"]
-        assert len(transport._cache_dma_tickets) == 1
-    assert not transport.ticket_active(ticket)
-    assert not transport._pending
-    assert not transport._cache_read_tickets
 
 
-def test_cache_prefetch_failure_cancels_already_acquired_sources():
-    transport = _transport(b"abcdefgh", window_bytes=4, slots=2)
-    closed = []
-
-    def request(source, offset, size):
-        if offset:
-            raise RuntimeError("injected source failure")
-        return SimpleNamespace(close=lambda: closed.append(offset))
-
-    transport.cache = SimpleNamespace(model_windows=True, slot_bytes=4, request=request)
-    transport._source = lambda path: path
-    transport.reap_cache_dma = lambda: None
-    with pytest.raises(RuntimeError, match="injected source failure"):
-        transport.begin_read([_binding(0, 8, 0)])
-    assert closed == [0]
-    assert not transport._cache_read_tickets
-    assert not transport.ring.reads
-    assert not transport._pending
 
 
 @pytest.mark.parametrize("model_windows", [False, True])

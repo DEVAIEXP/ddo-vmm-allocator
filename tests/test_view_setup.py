@@ -126,16 +126,18 @@ def test_outside_scope_retains_existing_prepare_release(monkeypatch):
 
 
 def test_structural_spans_preserve_aligned_payload_without_tensor_owners():
+    from ddo_vmm_allocator.component_arena_adapter import discover_component_layout
     root = torch.nn.Module()
     root.add_module("layers", torch.nn.ModuleList([
-        torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 3))
-        for _ in range(2)
-    ]))
-    selected, units, payload = module._discover_linear_layout(root, r".*")
-    spans = module._layout_view_spans(selected, units)
-    assert len(spans) == 2
-    assert sum(spans[-1]) == payload
+        torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 3)) for _ in range(2)]))
+    sources = SimpleNamespace(lookup=lambda source: ("file", source.data_ptr()))
+    layout = discover_component_layout(root.eval(), sources, buffer_limit_bytes=1024, unit_level="block")
+    spans = tuple((layout.parameters[indices[0]][1],
+                   layout.parameters[indices[-1]][1] + layout.parameters[indices[-1]][0].nbytes
+                   - layout.parameters[indices[0]][1]) for _, _, indices in layout.units)
+    assert len(spans) == 2 and sum(spans[-1]) == layout.payload_bytes
     assert all(isinstance(value, int) for span in spans for value in span)
+
 
 
 def test_setup_time_scopes_include_failed_calls(monkeypatch):

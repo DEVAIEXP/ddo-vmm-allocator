@@ -1,5 +1,15 @@
 # Native contracts and ownership
 
+## Unified VMM Fast component adapter
+
+`attach_vmm_fast` selects dense or saved-FP8 component ownership and uses the
+same native execution-unit engine. Geometry is passed per attachment, including
+nested module-list layouts; it is not configured through a process-wide switch.
+Persistent sources retain immutable descriptors/native bytes. Bounded native
+rings deliver payloads, and GPU look-ahead follows the observed execution queue.
+The old Linear-only fronts and Python staging/source speculation are removed.
+The protected NVMe baseline continues to use its region/weight-arena path.
+
 ## Recovery notification control
 
 The optional `ddo_vmm_set_recovery_warns_v1(0|1)` export changes a process-wide,

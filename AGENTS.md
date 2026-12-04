@@ -21,7 +21,8 @@ does not remove previously tracked content from Git history. No implicit history
 - scripts: explicit build/diagnostic/probe tools, never automatic runtime tuning.
 - tests and native/tests: CPU and explicitly approved hardware contracts.
 Native backing is device memory; driver WDDM pressure behavior is not emulated on
-Linux. Legacy adapters remain compatibility paths and must not be removed.
+Linux. VMM Fast uses the unified component adapter. Preserve the separate
+NVMe baseline and its region/weight-arena implementation.
 Sources retain immutable identity/descriptors and positioned Windows/POSIX reads.
 Keep owners across async I/O; serialize close with calls on the same handle.
 Persistent host storage is native bytes, not loader tensors. Storage commitment,

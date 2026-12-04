@@ -7,13 +7,10 @@ from .tensor_owners import TensorOwnerGroup, capture_model_tensor_owners
 # installation. Adapter imports may transitively query CUDA via optional
 # quantization backends; retain the public API without eagerly importing them.
 _ADAPTER_EXPORTS = {
-    "TransformerAttachReport": "diffusers_adapter",
-    "attach_transformer_blocks": "diffusers_adapter",
+    "attach_vmm_fast": "component_arena_adapter",
     "ModelArenaAttachReport": "model_arena_adapter",
     "ModelArenaModuleAdapter": "model_arena_adapter",
     "ModelArenaWeightStore": "model_arena_adapter",
-    "attach_model_linear_modules": "model_arena_adapter",
-    "inspect_model_linear_layout": "model_arena_adapter",
 }
 
 
@@ -31,15 +28,12 @@ def __dir__():
     return sorted(set(globals()) | set(_ADAPTER_EXPORTS))
 
 __all__ = [
+    "attach_vmm_fast",
     "CudaVmmCapabilities",
     "TensorOwnerGroup",
     "capture_model_tensor_owners",
     "detect_cuda_vmm_capabilities",
-    "TransformerAttachReport",
-    "attach_transformer_blocks",
     "ModelArenaAttachReport",
     "ModelArenaModuleAdapter",
     "ModelArenaWeightStore",
-    "attach_model_linear_modules",
-    "inspect_model_linear_layout",
 ]

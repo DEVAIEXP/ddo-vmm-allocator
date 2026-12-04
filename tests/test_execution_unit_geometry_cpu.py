@@ -90,6 +90,33 @@ def unit_names(result):
     return [name for name, _, _ in result.units]
 
 
+def test_component_pattern_changes_boundaries_without_dropping_weights():
+    root = FlatStack(blocks=4).eval()
+    explicit = layout(root, module_pattern=r"transformer_blocks\.\d+$", unit_level="block_child")
+    automatic = layout(root, unit_level="block_child")
+    assert explicit.capacity_snapshot() == automatic.capacity_snapshot()
+    assert sum(group.nbytes for group, _, _ in explicit.parameters) + sum(
+        group.nbytes for group, _ in explicit.component_lifetime_parameters
+    ) == sum(parameter.numel() * parameter.element_size() for parameter in root.parameters())
+    assert "proj_in" in unit_names(explicit) and "proj_out" in unit_names(explicit)
+
+
+def test_component_pattern_groups_sequential_blocks_without_a_module_list():
+    root = torch.nn.Module()
+    root.stack = torch.nn.Sequential(FlatBlock(), FlatBlock())
+    root.head = torch.nn.Linear(D, D)
+    result = layout(root, module_pattern=r"stack\.\d+$", unit_level="block")
+    assert unit_names(result) == ["stack.0", "stack.1", "head"]
+
+
+def test_component_pattern_rejects_no_match_before_mutation():
+    root = FlatStack(blocks=2).eval()
+    pointers = [value.data_ptr() for value in root.parameters()]
+    with pytest.raises(ValueError, match="no component execution modules matched"):
+        layout(root, module_pattern="missing", unit_level="block")
+    assert pointers == [value.data_ptr() for value in root.parameters()]
+
+
 def test_flat_stack_keeps_the_outermost_list_layout():
     root = FlatStack(blocks=20)
     result = layout(root)

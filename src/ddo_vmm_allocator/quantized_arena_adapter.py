@@ -58,7 +58,8 @@ class _PreparedComposite:
     physical_groups: tuple
 
 
-def discover_float8_component_layout(root, file_slices, *, buffer_limit_bytes=1024**2):
+def discover_float8_component_layout(root, file_slices, *, buffer_limit_bytes=1024**2,
+                                     module_pattern=".*", unit_level="block"):
     """Expand physical geometry before CUDA operations; no model mutation."""
     cls = _supported_backend()
     if not isinstance(root, torch.nn.Module) or any(module.training for module in root.modules()):
@@ -111,9 +112,7 @@ def discover_float8_component_layout(root, file_slices, *, buffer_limit_bytes=10
                                        _prepared_groups=tuple(groups),
                                        _component_lifetime_root_limit_bytes=buffer_limit_bytes,
                                        nested_units=False,
-                                       # Whole-block units until composite payloads are gated at
-                                       # child level (single-path plan, stage 3).
-                                       unit_level="block")
+                                       module_pattern=module_pattern, unit_level=unit_level)
     return layout, tuple(composites)
 
 
@@ -158,12 +157,14 @@ class Float8ComponentArenaAdapter(ComponentArenaAdapter):
         self._composites = ()
 
 
-def attach_float8_component_parameters(root, library, *, component_buffer_limit_bytes=1024**2, **store_kwargs):
+def attach_float8_component_parameters(root, library, *, component_buffer_limit_bytes=1024**2,
+                                       module_pattern=".*", unit_level="block", **store_kwargs):
     """Explicit experimental native API; no automatic default-route selection."""
     if not store_kwargs.get("native_transport_slot_size_bytes"):
         raise ValueError("FP8 ownership requires existing native immutable file transport")
     layout, composites = discover_float8_component_layout(
-        root, store_kwargs.get("file_slices"), buffer_limit_bytes=component_buffer_limit_bytes)
+        root, store_kwargs.get("file_slices"), buffer_limit_bytes=component_buffer_limit_bytes,
+        module_pattern=module_pattern, unit_level=unit_level)
     adjusted_kwargs, lifetime_charge = _component_lifetime_store_kwargs(layout, library, store_kwargs)
     store = ModelArenaWeightStore(library, payload_bytes=layout.payload_bytes, **adjusted_kwargs)
     adapter = Float8ComponentArenaAdapter(store, composites)

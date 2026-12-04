@@ -50,7 +50,7 @@ def run(library):
     torch.manual_seed(42)
     config = DynamicOffloadConfig(
         execution_mode="vmm_fast_runtime", vmm_native_transport=True,
-        vmm_component_tensor_ownership=True, vmm_component_buffer_limit_mb=0,
+        vmm_component_buffer_limit_mb=0,
         vmm_resident_weight_budget_gb=0.07, vmm_staging_buffer_gb=2 / 1024,
         vmm_page_mb=2, vmm_source_cache_gb=64 / 1024,
         vmm_source_registered_gb=64 / 1024,

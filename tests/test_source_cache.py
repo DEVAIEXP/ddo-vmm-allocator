@@ -305,48 +305,6 @@ def test_collect_completed_retires_only_ready_batch_owned_tickets(runtime, tmp_p
             del view, owner
 
 
-def test_speculative_cache_hit_and_ring_bypass_feed_one_dma_dependency(runtime, tmp_path):
-    from ddo_vmm_allocator.model_arena_adapter import _NativeShardTransport
-
-    torch, lib = runtime
-    payload = bytes(range(256)) * (PAGE // 256) + b"tail-source!!"
-    path = tmp_path / "speculative.bin"
-    path.write_bytes(payload)
-    bindings = [
-        SimpleNamespace(nbytes=8, offset=0, file_slice=SimpleNamespace(path=path, offset_bytes=0)),
-        SimpleNamespace(nbytes=13, offset=8, file_slice=SimpleNamespace(path=path, offset_bytes=PAGE)),
-    ]
-    with lib.create_model_arena(PAGE, page_size_bytes=PAGE) as arena:
-        transport = _NativeShardTransport(
-            lib, slot_size_bytes=PAGE, slots=2, device_ordinal=0,
-            cache_slot_bytes=PAGE, cache_slots=1, cache_process_limit_bytes=3 * PAGE,
-            cache_model_windows=True,
-        )
-        arena.prepare_view_range(0, 21)
-        view, buffer = cuda_uint8_tensor_from_address(arena.info.address, 21, owner=arena, backing="device")
-        arena.release_view_range(0, 21)
-        arena.fault_range(0, 21)
-        try:
-            upload = torch.cuda.Stream()
-            ticket = transport.begin_read(bindings)
-            assert not transport._cache_dma_tickets
-            ready = transport.upload_ticket(ticket, arena, upload)
-            torch.cuda.current_stream().wait_event(ready)
-            assert bytes(view.cpu().tolist()) == payload[:8] + payload[PAGE:]
-            transport.reap_cache_dma()
-            assert not transport._cache_read_tickets
-            assert transport.cache.snapshot()["live_tickets"] == 0
-            # Reused-source speculation may be cancelled without DMA or reread.
-            cancelled = transport.begin_read(bindings)
-            transport.discard_ticket(cancelled)
-            stats = transport.cache.snapshot()
-            assert stats["source_read_bytes"] == PAGE
-            assert stats["live_tickets"] == 0
-            assert stats["hits"] == 1
-        finally:
-            transport.close()
-            arena.unpin_range(0, 21)
-            del view, buffer
 
 
 @pytest.fixture
