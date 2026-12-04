@@ -126,6 +126,29 @@ int main(int argc, char** argv) {
         native_observer = {}; retire(w1); for (int i : {0, 2, 4}) retire(units[i]); closed();
         std::cout << "PASS W1 deficit bound\n";
 
+        // Capacity margin: the target is the deficit plus whole margin units. With
+        // one unit of margin, Tier 1 releases the third dead unit too; with a margin
+        // larger than what is releasable, the deficit alone still allows the retry.
+        for (const uint64_t margin_units : {uint64_t{1}, uint64_t{4}}) {
+            reset(); enable(); capacity_margin_bytes = margin_units * fixture_page;
+            { auto whole = allocate(6 * fixture_page); retire(whole); }
+            std::vector<void*> slots;
+            for (int i = 0; i < 6; ++i) slots.push_back(allocate(fixture_page));
+            for (int i : {1, 3, 5}) retire(slots[i]);
+            events_complete = true;
+            fail_nth("create", 1, oom);
+            auto margin = allocate(2 * fixture_page);
+            check(margin != nullptr, "margin: retry satisfied");
+            auto rm = refusal_record();
+            check(rm[f_deficit] == 2 * fixture_page && rm[f_t1_released] == 3
+                  && rm[f_termination] == term_satisfied, "margin: deficit plus margin targeted in Tier 1");
+            check(margin_units == 1 ? rm[f_t2_evictable] == none : rm[f_t2_evictable] == 0,
+                  "margin: Tier 2 entered only while the target is uncovered");
+            no_waits();
+            native_observer = {}; retire(margin); for (int i : {0, 2, 4}) retire(slots[i]); closed();
+        }
+        std::cout << "PASS capacity margin target\n";
+
         // A2: requester's resident units inside the cancelled lease are excluded;
         // its dead units outside the lease are eligible. Rollback restores charge.
         reset(); enable();

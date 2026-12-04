@@ -92,6 +92,7 @@ void reset() {
     arena_pages=arena_busy=arena_count_calls=arena_evict_calls=0; arena_page_bytes=fixture_page;
     arena_count_override=SIZE_MAX; arena_fail=arena_lock_violation=false;
     capacity_report_recorded=false; last_capacity_report={};
+    capacity_margin_bytes=0; // Exact-deficit contracts; the margin has its own case.
 }
 // Last capacity-transaction record through the experimental export.
 std::array<uint64_t,31> refusal_record() {

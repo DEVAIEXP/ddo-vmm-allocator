@@ -117,6 +117,13 @@ bool auto_segmented = false, allocation_started = false;
 uint64_t growable_reserve = 0;
 std::atomic<uint64_t> growable_created{0}, growable_fallbacks{0}, growable_trim_calls{0},
     growable_trim_released_units{0};
+// Capacity-transaction headroom above the refused lease's deficit, rounded up to
+// whole units. A non-overcommitting driver (native Linux) keeps part of the
+// memory cuMemGetInfo reports as free unobtainable through cuMemCreate, so a
+// release of exactly the deficit can leave the retry one unit short (observed:
+// 224 of 225 units created with ~23 MB still reported free). Policy constant;
+// the CPU contract fixtures set it to zero to keep their exact unit counts.
+uint64_t capacity_margin_bytes = 64ull << 20;
 // One request owns at most one dead-page recovery, including recursive admission.
 thread_local bool auto_recovery_used = false;
 thread_local int auto_recovery_error = 0;
@@ -903,10 +910,11 @@ int trim_shared_units() {
 }
 // One request-scoped capacity transaction after a clean capacity refusal.
 // Entry: no pool lock held; the refused lease is cancelled and its owner is
-// healthy. Work bounds: W1 Tier 1 releases <= D; W2 scans <= pages of the
-// owners snapshotted at entry; W3 owners = that snapshot; W4 arena evictions
-// <= evictable pages observed at Tier 2 entry; W5 waits only on the distinct
-// fences of the fewest pending units covering the remaining deficit. Busy
+// healthy. Target T = deficit D + capacity margin (whole units). Work bounds:
+// W1 Tier 1 releases <= T; W2 scans <= pages of the owners snapshotted at
+// entry; W3 owners = that snapshot; W4 arena evictions <= evictable pages
+// observed at Tier 2 entry; W5 waits only on the distinct fences of the fewest
+// pending units covering the remaining target. Busy
 // locks are counted and skipped, never waited on. Exactly one retry.
 template<class Retry>
 void* run_capacity_transaction(int device, CUcontext context, cudaStream_t stream,
@@ -934,7 +942,7 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
         size_t free_bytes = 0, total_bytes = 0;
         return cuMemGetInfo(&free_bytes, &total_bytes) == CUDA_SUCCESS ? free_bytes : unobserved;
     };
-    uint64_t free_retry = unobserved;
+    uint64_t free_retry = unobserved, target_bytes = unobserved;
     struct RetryPlacement {
         bool observed = false, same_owner = false;
         uint64_t offset = unobserved, size = unobserved, missing = unobserved, unit_index = unobserved,
@@ -945,10 +953,10 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
         if (show_capacity_report(termination == term_satisfied)) {
             auto v = [](uint64_t value) { return static_cast<unsigned long long>(value); };
             const auto& p = retry_placement;
-            std::fprintf(stderr, "DDO segmented capacity placement: free_before_retry=%llu refused_shared=%d refused_offset=%llu refused_size=%llu refused_missing=%llu"
+            std::fprintf(stderr, "DDO segmented capacity placement: target=%llu free_before_retry=%llu refused_shared=%d refused_offset=%llu refused_size=%llu refused_missing=%llu"
                 " refused_unit=%llu retry_refused=%d retry_same_owner=%d retry_offset=%llu retry_size=%llu"
                 " retry_missing=%llu retry_unit=%llu retry_operation=%llu retry_status=%llu (unobserved=%llu)\n",
-                v(free_retry), refused.owner->shared ? 1 : 0,
+                v(target_bytes), v(free_retry), refused.owner->shared ? 1 : 0,
                 v(refused.lease_offset), v(refused.lease_size), v(refused.refusal.missing),
                 v(refused.refusal.unit == SIZE_MAX ? unobserved : refused.refusal.unit),
                 p.observed ? 1 : 0, p.same_owner ? 1 : 0, v(p.offset), v(p.size), v(p.missing), v(p.unit_index),
@@ -964,6 +972,10 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
     auto_recovery_used = true;
     if (!unit || r.deficit_bytes == unobserved || !r.deficit_bytes) return finish(term_no_release);
     const size_t deficit = static_cast<size_t>(r.deficit_bytes);
+    const uint64_t margin_units = (capacity_margin_bytes + unit - 1) / unit;
+    const size_t target = margin_units > (SIZE_MAX - deficit) / unit ? SIZE_MAX
+        : deficit + static_cast<size_t>(margin_units) * unit;
+    target_bytes = target;
     size_t released = 0;
     auto excluded = [&](const std::shared_ptr<Backing>& owner, size_t offset) {
         return owner == refused.owner && offset < refused.lease_offset + refused.lease_size
@@ -992,14 +1004,14 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
         r.t1_owners_busy = r.t1_scanned = r.t1_released = r.t1_pending = 0;
         r.t1_live = r.t1_quarantined = r.t1_discarded = r.t1_excluded = 0;
         for (const auto& owner : owners) {
-            if (released >= deficit) break;
+            if (released >= target) break;
             std::unique_lock lock(pool_mutex, std::try_to_lock);
             if (!lock || owner->retiring) { ++r.t1_owners_busy; continue; }
             if (reap_segmented(*owner)) { lock.unlock(); return finish(term_completion_error); } // Retained by reap.
             if (owner->segmented->unit_bytes() != unit) continue;
             owner->retiring = true;
             const size_t pages = owner->segmented->page_count();
-            for (size_t i = 0; i < pages && released < deficit; ++i) {
+            for (size_t i = 0; i < pages && released < target; ++i) {
                 ++r.t1_scanned;
                 const size_t offset = i * unit;
                 if (excluded(owner, offset)) { ++r.t1_excluded; continue; }
@@ -1024,11 +1036,11 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
     tier_done(TimingOp::transaction_tier1);
 #endif
     // Tier 2: unpinned model-arena pages only, through the pressure lock order.
-    if (released < deficit) {
+    if (released < target) {
         const auto count = pressure_count_arena_pages(device);
         r.t2_evictable = count.evictable_pages; r.t2_busy_arenas = count.busy_arenas;
         r.t2_evictions = 0; r.t2_bytes = 0; r.t2_status = 1;
-        while (released < deficit && r.t2_evictions < count.evictable_pages) {
+        while (released < target && r.t2_evictions < count.evictable_pages) {
             const auto eviction = pressure_evict_arena_page(device);
             r.t2_busy_arenas = std::max<uint64_t>(r.t2_busy_arenas, eviction.busy_arenas);
             if (eviction.outcome == ArenaEviction::failed) { r.t2_status = 2; return finish(term_driver_error); }
@@ -1041,12 +1053,12 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
 #endif
     // Tier 3 (bounded completion wait): only selected pending units.
     // t3_status: 1 ran, 2 capture active, 3 wait failed, 4 capture unobserved, 5 pool busy.
-    if (released < deficit && !pending.empty()) {
+    if (released < target && !pending.empty()) {
         CUstreamCaptureStatus capture = CU_STREAM_CAPTURE_STATUS_NONE;
         if (cuStreamIsCapturing(reinterpret_cast<CUstream>(stream), &capture) != CUDA_SUCCESS) r.t3_status = 4;
         else if (capture != CU_STREAM_CAPTURE_STATUS_NONE) r.t3_status = 2;
         else {
-            const size_t needed = (deficit - released + unit - 1) / unit;
+            const size_t needed = (target - released + unit - 1) / unit;
             if (pending.size() > needed) pending.resize(needed);
             struct Wait { std::shared_ptr<Backing> owner; SpanFenceOwner fence; };
             std::vector<Wait> waits;
@@ -1083,7 +1095,7 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
                     }
                 }
                 for (const auto& candidate : pending) {
-                    if (released >= deficit) break;
+                    if (released >= target) break;
                     std::unique_lock lock(pool_mutex, std::try_to_lock);
                     if (!lock || candidate.owner->retiring) continue;
                     candidate.owner->retiring = true;
@@ -1127,6 +1139,8 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
     pending_capacity_refusal = {};
     if (retry_rollback_retained) return finish(term_rollback_retained);
     if (!capacity) return finish(term_driver_error);
+    // Termination keeps its deficit meaning: retry_refused once the deficit itself
+    // was released, even when the margin could not be fully covered.
     return finish(released >= deficit ? term_retry_refused : term_partial_release);
 }
 #endif
