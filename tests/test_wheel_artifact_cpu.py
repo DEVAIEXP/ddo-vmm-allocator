@@ -165,6 +165,80 @@ def test_windows_wheel_without_bridge_selection_is_unchanged(tmp_path, monkeypat
         builder.finalize("standard", data, "unused.whl")
 
 
+def linux_bridge_files(tmp_path, **overrides):
+    module = tmp_path / "ddo_vmm_torch_bridge.cpython-312-x86_64-linux-gnu.so"
+    module.write_bytes(elf_bytes())
+    identity = {"abi": 1, "torch_version": "2.12.1+cu132", "torch_git": "7269437", "python": "cp312",
+                "platform": "linux", "module": module.name, "sha256": hashlib.sha256(elf_bytes()).hexdigest()}
+    identity.update(overrides)
+    path = tmp_path / "bridge.json"
+    path.write_text(json.dumps(identity))
+    return module, path
+
+
+def select_linux_native(tmp_path, monkeypatch):
+    binary = tmp_path / "existing.so"
+    binary.write_bytes(elf_bytes())
+    monkeypatch.setenv("DDO_VMM_WHEEL_LIBRARY", str(binary))
+    monkeypatch.setenv("DDO_VMM_WHEEL_SHA256", hashlib.sha256(elf_bytes()).hexdigest())
+    monkeypatch.delenv("DDO_VMM_WHEEL_ABI_REPORT", raising=False)
+
+
+def test_linux_wheel_includes_a_hash_selected_torch_bridge(tmp_path, monkeypatch):
+    select_linux_native(tmp_path, monkeypatch)
+    module, identity = linux_bridge_files(tmp_path)
+    monkeypatch.setenv("DDO_VMM_WHEEL_TORCH_BRIDGE", str(module))
+    monkeypatch.setenv("DDO_VMM_WHEEL_TORCH_BRIDGE_IDENTITY", str(identity))
+    builder, data = build_hook(tmp_path), {}
+    try:
+        builder.initialize("standard", data)
+        sources = {destination: Path(source) for source, destination in data["force_include"].items()}
+        assert sources[f"ddo_vmm_allocator/native/linux/{module.name}"].read_bytes() == elf_bytes()
+        recorded = json.loads(sources["ddo_vmm_allocator/native/linux/ddo_vmm_torch_bridge.json"].read_text())
+        assert recorded["platform"] == "linux" and recorded["module"] == module.name
+    finally:
+        builder.finalize("standard", data, "unused.whl")
+
+
+@pytest.mark.parametrize("files, overrides", [
+    ("linux", {"platform": "win32"}),                          # identity of another platform
+    ("linux", {"module": "ddo_vmm_torch_bridge.cp312-win_amd64.pyd"}),  # Windows module name
+    ("windows", {"platform": "linux", "module": "ddo_vmm_torch_bridge.cpython-312-x86_64-linux-gnu.so"}),
+])
+def test_torch_bridge_of_another_platform_is_refused_for_a_linux_wheel(tmp_path, monkeypatch, files, overrides):
+    select_linux_native(tmp_path, monkeypatch)
+    if files == "linux":
+        module, identity = linux_bridge_files(tmp_path, **overrides)
+    else:
+        module = tmp_path / overrides["module"]
+        module.write_bytes(pe_bytes())
+        identity = tmp_path / "bridge.json"
+        identity.write_text(json.dumps({"abi": 1, "torch_version": "2.12.1+cu132", "torch_git": "7269437",
+                                        "python": "cp312", "sha256": hashlib.sha256(pe_bytes()).hexdigest(),
+                                        **overrides}))
+    monkeypatch.setenv("DDO_VMM_WHEEL_TORCH_BRIDGE", str(module))
+    monkeypatch.setenv("DDO_VMM_WHEEL_TORCH_BRIDGE_IDENTITY", str(identity))
+    builder = build_hook(tmp_path)
+    try:
+        with pytest.raises(ValueError):
+            builder.initialize("standard", {})
+    finally:
+        builder.finalize("standard", {}, "unused.whl")
+
+
+def test_windows_bridge_identity_is_refused_for_a_windows_wheel_with_a_linux_module(tmp_path, monkeypatch):
+    select_native(tmp_path, monkeypatch)
+    module, identity = linux_bridge_files(tmp_path)
+    monkeypatch.setenv("DDO_VMM_WHEEL_TORCH_BRIDGE", str(module))
+    monkeypatch.setenv("DDO_VMM_WHEEL_TORCH_BRIDGE_IDENTITY", str(identity))
+    builder = build_hook(tmp_path)
+    try:
+        with pytest.raises(ValueError):
+            builder.initialize("standard", {})
+    finally:
+        builder.finalize("standard", {}, "unused.whl")
+
+
 @pytest.mark.parametrize("overrides, only", [({"sha256": "0" * 64}, None), ({"torch_git": ""}, None),
                                              ({"module": "other.pyd"}, None), ({}, "module"), ({}, "identity")])
 def test_torch_bridge_selection_is_refused_when_incomplete_or_mismatched(tmp_path, monkeypatch, overrides, only):

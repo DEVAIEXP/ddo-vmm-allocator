@@ -26,8 +26,8 @@ as unavailable rather than claiming that old binaries were silenced.
 
 PyTorch's `CUDAPluggableAllocator` publishes a null pointer returned by the
 native allocator as tensor storage without raising, so a final allocation
-refusal surfaces later as an illegal memory access. The optional Windows
-module `native/torch_bridge` (a separate Torch-linked project, never part of
+refusal surfaces later as an illegal memory access. The optional Windows and
+Linux module `native/torch_bridge` (a separate Torch-linked project, never part of
 the Driver-only library) registers the same `ddo_vmm_torch_malloc`/`free`
 exports of the already-loaded library through `createCustomAllocator`; it does
 not load the library itself. Successful pointers and frees pass unchanged.

@@ -26,12 +26,17 @@ It does not enable recording automatically; use a separate candidate directory.
 Its internal ABI is not a supported Python residency-control interface.
 
 The optional checked PyTorch bridge is a separate CMake project in
-`native/torch_bridge` (MSVC Windows x64). Configure a new candidate directory
-with `-DDDO_VMM_BUILD_TORCH_BRIDGE=ON` and explicit `TORCH_ROOT` (the target
-environment's `site-packages/torch`), `PYTHON_ROOT`, `PYTHON_LIBRARY` and
-`CUDA_ROOT` (headers only). It always builds `checked_allocation_cpu`, a CPU
-policy test without Torch or CUDA. Record the Torch version/git revision,
-CPython tag, toolchain and module SHA256 in its identity JSON.
+`native/torch_bridge` (MSVC Windows x64 and GCC Linux x86-64). Configure a new
+candidate directory with `-DDDO_VMM_BUILD_TORCH_BRIDGE=ON` and explicit
+`TORCH_ROOT` (the target environment's `site-packages/torch`), `CUDA_ROOT` (a
+complete CUDA toolkit; headers only) and `BRIDGE_SUFFIX` (the target
+interpreter's `EXT_SUFFIX`). Windows also needs `PYTHON_ROOT` and
+`PYTHON_LIBRARY`; Linux needs `PYTHON_INCLUDE_DIR` and `TORCH_CXX11_ABI`
+(`torch.compiled_with_cxx11_abi()` as 0 or 1) and links no libpython or RPATH.
+It always builds `checked_allocation_cpu`, a CPU policy test without Torch or
+CUDA. Record the Torch version/git revision, CPython tag, toolchain and module
+SHA256 in its identity JSON. The DDO candidate generator does all of this with
+`--torch-python`.
 
 Build helpers have fixed paths: inspect before running. Record source revision/
 dirty state, features, compiler/toolkit, architecture, exports, dependencies and hash.

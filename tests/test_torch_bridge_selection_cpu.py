@@ -114,8 +114,11 @@ def test_matching_identity_registers_the_same_exports_through_the_bridge(setup):
     assert torch_allocator.installed_pool_configuration()["segmented_auto"] is True
 
 
+OTHER_PLATFORM = "win32" if sys.platform == "linux" else "linux"
+
+
 @pytest.mark.parametrize("field, value", [("torch_version", "2.13.0+cu132"), ("torch_git", "other"),
-                                          ("python", "cp311"), ("platform", "linux"), ("abi", 2)])
+                                          ("python", "cp311"), ("platform", OTHER_PLATFORM), ("abi", 2)])
 def test_identity_mismatch_keeps_the_plain_path(setup, field, value):
     setup.write_bridge(**{field: value})
     setup.run()

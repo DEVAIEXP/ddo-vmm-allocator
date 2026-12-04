@@ -34,12 +34,13 @@ Python/Torch-specific wheel multiplication unless the actual native ABI requires
 Maintain reviewed DDO adapter/allocator API pairings. Tags, push, registry upload
 and promotion are explicit release actions, never implicit documentation tasks.
 
-A Windows wheel can also include the optional checked PyTorch allocation bridge:
-set both `DDO_VMM_WHEEL_TORCH_BRIDGE` (the built `.pyd`) and
-`DDO_VMM_WHEEL_TORCH_BRIDGE_IDENTITY` (its JSON identity: abi, torch_version,
-torch_git, python, platform, module, sha256). The hook verifies the module name,
-SHA256 and PE architecture, snapshots both into `native/win32/` and never builds
-or loads them. Without these variables Windows wheels are unchanged. The module
+A Windows or Linux wheel can also include the optional checked PyTorch
+allocation bridge: set both `DDO_VMM_WHEEL_TORCH_BRIDGE` (the built `.pyd` or
+`.so`) and `DDO_VMM_WHEEL_TORCH_BRIDGE_IDENTITY` (its JSON identity: abi,
+torch_version, torch_git, python, platform, module, sha256). The hook verifies
+that the identity platform and module suffix match the wheel platform, the
+SHA256 and the PE or ELF architecture, snapshots both into `native/win32/` or
+`native/linux/` and never builds or loads them. Without these variables the wheels are unchanged. The module
 is specific to one PyTorch build and CPython ABI; other environments keep the
 plain allocator registration at runtime.
 
