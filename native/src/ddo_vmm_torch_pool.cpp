@@ -35,6 +35,7 @@ bool query_windows_memory(int device_ordinal, ddo_vmm_windows_memory_info* out_i
 #include "ddo_vmm_pool_dependency_trace.h"
 #endif
 #include <cuda.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -1654,6 +1655,48 @@ ddo_vmm_detail::ArenaPoolRelease ddo_vmm_pool_release_for_arena(
                 // provides a returned-call receipt for empty VA/context cleanup.
                 owner.region.reset();
             });
+#ifdef DDO_VMM_SEGMENTED_POOL_CPU
+        if (result.status != CompletedRelease::failed && result.bytes < required) {
+            // Whole-backing recovery skips segmented owners: their physical units
+            // have separate ownership. Release their completed dead units here with
+            // the capacity transaction's Tier 1 rule (query only, never wait) and
+            // its margin, because a driver without oversubscription can refuse the
+            // exact page while reporting it free.
+            const uint64_t missing = required - result.bytes;
+            const uint64_t target = missing > UINT64_MAX - capacity_margin_bytes
+                ? UINT64_MAX : missing + capacity_margin_bytes;
+            std::vector<std::shared_ptr<Backing>> owners;
+            {
+                std::unique_lock lock(pool_mutex, std::try_to_lock);
+                if (lock)
+                    for (const auto& owner : backings)
+                        if (owner->segmented && !owner->retiring && owner->device == device
+                            && reinterpret_cast<uintptr_t>(owner->context) == context_address)
+                            owners.push_back(owner);
+            }
+            uint64_t released = 0;
+            for (const auto& owner : owners) {
+                if (released >= target) break;
+                const uint64_t unit = owner->segmented->unit_bytes();
+                if (!unit) continue;
+                const auto units = static_cast<size_t>(std::min<uint64_t>(
+                    (target - released + unit - 1) / unit, owner->segmented->page_count()));
+                const auto part = reclaim_segmented(owner, owner->segmented->page_count(), units);
+                released += static_cast<uint64_t>(part.released) * unit;
+                if (part.error) { result.status = CompletedRelease::failed; break; }
+            }
+            if (ddo_vmm_detail::show_recovery_warnings()) {
+                std::fprintf(stderr, "DDO arena page recovery: segmented_owners=%llu target=%llu released=%llu\n",
+                    static_cast<unsigned long long>(owners.size()), static_cast<unsigned long long>(target),
+                    static_cast<unsigned long long>(released));
+                std::fflush(stderr);
+            }
+            if (released && result.status != CompletedRelease::failed) {
+                result.bytes = released > SIZE_MAX - result.bytes ? SIZE_MAX : result.bytes + static_cast<size_t>(released);
+                result.status = CompletedRelease::released;
+            }
+        }
+#endif
         if (result.status == CompletedRelease::failed)
             failures.fetch_add(1, std::memory_order_relaxed);
     } catch (...) {

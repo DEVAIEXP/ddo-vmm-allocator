@@ -149,6 +149,33 @@ int main(int argc, char** argv) {
         }
         std::cout << "PASS capacity margin target\n";
 
+        // Arena page refusal: whole-backing recovery skips segmented owners, so the
+        // arena path releases their completed dead units (query only, no waits)
+        // up to the page plus the margin. Live and pending units are kept.
+        for (const uint64_t margin_units : {uint64_t{0}, uint64_t{2}}) {
+            reset(); enable(); capacity_margin_bytes = margin_units * fixture_page;
+            { auto whole = allocate(6 * fixture_page); retire(whole); }
+            std::vector<void*> slots;
+            for (int i = 0; i < 6; ++i) slots.push_back(allocate(fixture_page));
+            for (int i : {1, 3, 5}) retire(slots[i]);
+            auto owner = backings[0];
+            const auto context = reinterpret_cast<uintptr_t>(fixture_context());
+            const auto pending = ddo_vmm_pool_release_for_arena(0, context, fixture_page);
+            check(!pending.bytes && unit_count(owner, SegmentedUnitKind::resident) == 6,
+                  "arena: pending dead units are never released or waited on");
+            events_complete = true;
+            const auto arena = ddo_vmm_pool_release_for_arena(0, context, fixture_page);
+            const size_t expected = margin_units ? 3 : 1;
+            check(arena.status == CompletedRelease::released && arena.bytes == expected * fixture_page
+                  && unit_count(owner, SegmentedUnitKind::resident) == 6 - expected,
+                  "arena: completed dead units released up to page plus margin");
+            check(ddo_vmm_pool_release_for_arena(0, context + 1, fixture_page).status == CompletedRelease::failed,
+                  "arena: foreign context refused");
+            no_waits();
+            for (int i : {0, 2, 4}) retire(slots[i]); closed();
+        }
+        std::cout << "PASS arena segmented recovery\n";
+
         // A2: requester's resident units inside the cancelled lease are excluded;
         // its dead units outside the lease are eligible. Rollback restores charge.
         reset(); enable();
