@@ -34,6 +34,13 @@ bool query_windows_memory(int device_ordinal, ddo_vmm_windows_memory_info* out_i
 #include "ddo_vmm_pool_lifetime_trace.h"
 #include "ddo_vmm_pool_dependency_trace.h"
 #endif
+#include "ddo_vmm_local_ceiling.h"
+// The WDDM local-budget ceiling needs the capacity transaction (automatic
+// segmented owners) and the Windows DXGI observation (timing counters build).
+#if defined(DDO_VMM_SEGMENTED_DRIVER_CANDIDATE) && defined(DDO_VMM_AUTO_SEGMENTED_CANDIDATE) \
+    && defined(DDO_VMM_TIMING_COUNTERS) && defined(_WIN32)
+#define DDO_VMM_LOCAL_CEILING 1
+#endif
 #include <cuda.h>
 #include <algorithm>
 #include <atomic>
@@ -129,11 +136,34 @@ uint64_t capacity_margin_bytes = 64ull << 20;
 thread_local bool auto_recovery_used = false;
 thread_local int auto_recovery_error = 0;
 thread_local size_t auto_request_depth = 0;
+// WDDM local-budget ceiling (see ddo_vmm_local_ceiling.h). Cold configured;
+// read without the pool lock, hence atomic. Per-request state is thread-local.
+std::atomic<bool> local_ceiling_enabled{false};
+std::atomic<uint64_t> local_ceiling_reserve_bytes{256ull << 20};
+constexpr uint64_t local_ceiling_max_observation_age_ns = 100ull * 1000 * 1000;
+LocalCeilingObservation local_ceiling_observation;
+// refusals: creations refused; soft_retries: requests handed to the Driver
+// after a refusal released nothing; unobserved: decisions without a budget;
+// arena_reliefs: arena pages that first released completed pool backing.
+std::atomic<uint64_t> local_ceiling_refusals{0}, local_ceiling_soft_retries{0},
+    local_ceiling_unobserved{0}, local_ceiling_arena_reliefs{0};
+thread_local bool local_ceiling_bypass = false;
+thread_local bool local_ceiling_refused_request = false;
+// Termination of this request's capacity transaction (0 when none ran).
+thread_local uint64_t request_termination = 0;
 struct AutoRequestScope {
     AutoRequestScope() {
-        if (!auto_request_depth++) { auto_recovery_used = false; auto_recovery_error = 0; }
+        if (!auto_request_depth++) {
+            auto_recovery_used = false; auto_recovery_error = 0;
+            local_ceiling_refused_request = false; request_termination = 0;
+        }
     }
     ~AutoRequestScope() { --auto_request_depth; }
+};
+struct LocalCeilingBypassScope {
+    bool previous = local_ceiling_bypass;
+    LocalCeilingBypassScope() { local_ceiling_bypass = true; }
+    ~LocalCeilingBypassScope() { local_ceiling_bypass = previous; }
 };
 // Capacity transaction report. Every field starts unavailable (UINT64_MAX);
 // a value is written only when it was observed. Never report a missing
@@ -187,13 +217,20 @@ CapacityReport begin_capacity_report(size_t bytes, size_t unit, const SegmentedR
     r.rollback_retained = refusal.retained;
     return r;
 }
+// A local-budget ceiling refusal that released nothing is handed to the Driver
+// unchanged by the soft retry (ddo_vmm_pool_malloc); it is not a failure.
+bool local_ceiling_deferred(uint64_t termination) {
+    return local_ceiling_refused_request
+        && (termination == term_no_release || termination == term_quota_consumed);
+}
 void publish_capacity_report(const CapacityReport& r) {
     // Caller must not hold pool_mutex.
     {
         std::scoped_lock lock(pool_mutex);
         last_capacity_report = r; capacity_report_recorded = true;
     }
-    if (!show_capacity_report(r.termination == term_satisfied)) return;
+    const bool deferred = local_ceiling_deferred(r.termination);
+    if (!show_capacity_report(r.termination == term_satisfied || deferred)) return;
     auto v = [](uint64_t value) { return static_cast<unsigned long long>(value); };
     std::fprintf(stderr, "DDO segmented capacity transaction: request=%llu deficit=%llu owner_new=%llu operation=%llu"
         " status_first=%llu status_barrier=%llu status_continuation=%llu rollback_fresh=%llu rollback_released=%llu"
@@ -213,6 +250,11 @@ void publish_capacity_report(const CapacityReport& r) {
             "DDO allocation recovery: status=recovered requested_bytes=%llu; "
             "allocation succeeded after releasing unused GPU backing; execution can continue.\n",
             v(r.request_bytes));
+    } else if (deferred) {
+        std::fprintf(stderr,
+            "DDO allocation recovery: status=deferred requested_bytes=%llu termination=%llu; "
+            "nothing was releasable below the local memory budget; the request goes to the Driver unchanged.\n",
+            v(r.request_bytes), v(r.termination));
     } else {
         std::fprintf(stderr,
             "DDO allocation recovery: status=failed requested_bytes=%llu termination=%llu; "
@@ -950,8 +992,8 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
             operation = unobserved, status = unobserved;
     } retry_placement;
     auto finish = [&](uint64_t termination, void* pointer = nullptr) {
-        r.termination = termination; publish_capacity_report(r);
-        if (show_capacity_report(termination == term_satisfied)) {
+        r.termination = termination; request_termination = termination; publish_capacity_report(r);
+        if (show_capacity_report(termination == term_satisfied || local_ceiling_deferred(termination))) {
             auto v = [](uint64_t value) { return static_cast<unsigned long long>(value); };
             const auto& p = retry_placement;
             std::fprintf(stderr, "DDO segmented capacity placement: target=%llu free_before_retry=%llu refused_shared=%d refused_offset=%llu refused_size=%llu refused_missing=%llu"
@@ -1358,6 +1400,94 @@ extern "C" DDO_VMM_API int ddo_exp_segmented_last_refusal(uint64_t* output, size
 #endif
 #endif
 
+namespace ddo_vmm_detail {
+#ifdef DDO_VMM_LOCAL_CEILING
+namespace {
+// Caller holds no pool lock (the DXGI query never runs under it).
+LocalCeilingDecision local_ceiling_decide(int device, size_t bytes) noexcept {
+    try {
+        return local_ceiling_observation.decide(timing_now_ns(), local_ceiling_max_observation_age_ns,
+            static_cast<uint64_t>(bytes), local_ceiling_reserve_bytes.load(std::memory_order_relaxed),
+            [device](uint64_t& budget, uint64_t& usage) {
+                ddo_vmm_windows_memory_info info{};
+                if (!query_windows_memory(device, &info)) return false;
+                budget = info.local_budget_bytes; usage = info.local_usage_bytes;
+                return true;
+            });
+    } catch (...) { return LocalCeilingDecision::unobserved; }
+}
+}
+#endif
+bool local_ceiling_refuses([[maybe_unused]] int device, [[maybe_unused]] size_t bytes) noexcept {
+#ifdef DDO_VMM_LOCAL_CEILING
+    // The capacity transaction's retry and the soft retry reach the Driver unchanged.
+    if (local_ceiling_enabled.load(std::memory_order_relaxed) && !local_ceiling_bypass
+        && !capacity_transaction_active) {
+        const auto decision = local_ceiling_decide(device, bytes);
+        if (decision == LocalCeilingDecision::unobserved)
+            local_ceiling_unobserved.fetch_add(1, std::memory_order_relaxed);
+        if (decision == LocalCeilingDecision::refuse) {
+            local_ceiling_refusals.fetch_add(1, std::memory_order_relaxed);
+            local_ceiling_refused_request = true;
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+bool local_ceiling_arena_over_budget([[maybe_unused]] int device, [[maybe_unused]] size_t bytes) noexcept {
+#ifdef DDO_VMM_LOCAL_CEILING
+    if (local_ceiling_enabled.load(std::memory_order_relaxed)) {
+        const auto decision = local_ceiling_decide(device, bytes);
+        if (decision == LocalCeilingDecision::unobserved)
+            local_ceiling_unobserved.fetch_add(1, std::memory_order_relaxed);
+        if (decision == LocalCeilingDecision::refuse) {
+            local_ceiling_arena_reliefs.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+}
+
+// Cold configuration of the WDDM local-budget ceiling (experimental).
+// enabled 0/1; reserve_bytes is kept free below the DXGI local budget (at most
+// 4 GiB). Returns 0 on success, 1 when refused (invalid value, or after the
+// first allocation / with any owner), 3 when enabling is unsupported by this
+// build or platform (Windows with automatic segmented owners and timing
+// counters only). Disabling is always accepted before the first allocation.
+extern "C" DDO_VMM_API int ddo_exp_configure_local_ceiling(int enabled, uint64_t reserve_bytes) noexcept {
+    try {
+        if ((enabled != 0 && enabled != 1) || reserve_bytes > (4ull << 30)) return 1;
+#ifdef DDO_VMM_LOCAL_CEILING
+        std::scoped_lock lock(pool_mutex);
+        if (allocation_started || !backings.empty() || !records.empty() || !driver_storage_owners.empty()) return 1;
+        local_ceiling_enabled.store(enabled != 0, std::memory_order_relaxed);
+        local_ceiling_reserve_bytes.store(reserve_bytes, std::memory_order_relaxed);
+        local_ceiling_observation.invalidate();
+        return 0;
+#else
+        return enabled ? 3 : 0;
+#endif
+    } catch (...) { return 2; }
+}
+// Local-budget ceiling observations (6): enabled, reserve bytes, refused pool
+// creations, soft retries handed to the Driver, decisions without a budget
+// observation, arena pages that first released completed pool backing.
+extern "C" DDO_VMM_API int ddo_exp_local_ceiling_stats_v1(uint64_t* output, size_t count) noexcept {
+    if (!output || count != 6) return 1;
+#ifdef DDO_VMM_LOCAL_CEILING
+    const uint64_t values[6]{local_ceiling_enabled.load() ? 1u : 0u, local_ceiling_reserve_bytes.load(),
+        local_ceiling_refusals.load(), local_ceiling_soft_retries.load(), local_ceiling_unobserved.load(),
+        local_ceiling_arena_reliefs.load()};
+    std::copy(std::begin(values), std::end(values), output);
+    return 0;
+#else
+    return 3;
+#endif
+}
+
 void* ddo_vmm_pool_malloc(size_t bytes, int device, cudaStream_t stream) noexcept {
 #ifdef DDO_VMM_TIMING_COUNTERS
     // Sample before the timed scope and before any pool lock is taken.
@@ -1491,6 +1621,27 @@ void* ddo_vmm_pool_malloc(size_t bytes, int device, cudaStream_t stream) noexcep
                 });
             }
             pending_capacity_refusal = {};
+            // Soft ceiling: a local-budget refusal whose transaction released
+            // nothing (or whose recovery quota was already used) is handed to
+            // the Driver once, unchanged, so the ceiling never turns a request
+            // the Driver would satisfy into a failure. A transaction that ran
+            // its retry already reached the Driver (the retry bypasses the
+            // ceiling); Driver errors and retained rollbacks are not retried.
+            if (!pointer && local_ceiling_refused_request
+                && (request_termination == term_no_release || request_termination == term_quota_consumed)) {
+                local_ceiling_soft_retries.fetch_add(1, std::memory_order_relaxed);
+                LocalCeilingBypassScope bypass;
+                const auto again = pool_attempt();
+                pointer = again ? *again : nullptr;
+                pending_capacity_refusal = {};
+                if (!pointer) {
+                    std::fprintf(stderr,
+                        "DDO allocation recovery: status=failed requested_bytes=%llu; the Driver refused the "
+                        "request after the local memory budget ceiling found nothing releasable.\n",
+                        static_cast<unsigned long long>(bytes));
+                    std::fflush(stderr);
+                }
+            }
 #endif
             return attempt.finish(pointer);
         }

@@ -70,6 +70,34 @@ recreated bytes, unavailable observations, failures and three reserved zeros.
 Older artifacts without these optional exports report unavailable statistics and
 refuse explicit enablement. There is no activation eviction or codec dependency.
 
+## WDDM local-budget ceiling
+
+`ddo_exp_configure_local_ceiling(enabled, reserve_bytes)` is a cold setting,
+refused after the first pool allocation; enabling returns 3 on builds or
+platforms without it (Windows, segmented Driver, automatic segmented owners and
+timing counters). When enabled, a segmented unit creation whose size would take
+the DXGI local usage above the local budget minus the reserve is refused before
+the Driver call with `CUDA_ERROR_OUT_OF_MEMORY`, so the existing capacity
+transaction rolls back, releases completed dead units and unpinned arena pages,
+and makes its single retry. The retry and the soft retry bypass the ceiling:
+when a refused request's transaction released nothing (`no_release`) or its
+recovery quota was already used, the request is attempted once more through the
+Driver unchanged, and that deferral is not reported as a failure. A real Driver
+refusal after the retry stays final.
+
+One DXGI observation serves a 100 ms window; bytes admitted since then are added
+to its usage, and a refusal invalidates it. An unavailable observation never
+refuses. Model-arena pages are never refused: above the budget, the first page
+of a fault range releases completed idle pool backing (query only, no waits)
+before its creation. Non-segmented regions, pinned host memory and the
+non-local segment are outside the ceiling.
+
+`ddo_exp_local_ceiling_stats_v1` reports 6 uint64 fields: enabled, reserve
+bytes, refusals, soft retries, unobserved decisions and arena reliefs (process
+lifetime). The installer applies it from `local_budget_ceiling`
+(`DDO_VMM_LOCAL_BUDGET_CEILING`): `auto` enables it on Windows with automatic
+segmented owners and stays off on a binary without it; `on` refuses instead.
+
 ## General ownership
 
 The implementation is model-agnostic and uses CUDA Driver API C ABI handles.

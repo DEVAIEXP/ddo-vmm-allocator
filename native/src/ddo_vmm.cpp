@@ -10,6 +10,7 @@
 #include "ddo_vmm_arena_access.h"
 #include "access_oom.h"
 #include "ddo_vmm_budget_admission.h"
+#include "ddo_vmm_local_ceiling.h"
 #include "ddo_vmm_execution_recheck.h"
 #include "ddo_vmm_capacity_transaction.h"
 #ifdef DDO_VMM_TIMING_COUNTERS
@@ -1668,6 +1669,9 @@ extern "C" ddo_vmm_status ddo_vmm_model_arena_fault_range(
         return DDO_VMM_CUDA_ERROR;
     }
     bool pool_recovery_used = false;
+#ifdef DDO_VMM_NATIVE_SPAN_POOL
+    bool ceiling_relief_used = false;
+#endif
     for (size_t page_index = begin_page; page_index < end_page; ++page_index) {
         auto& page = arena->pages[page_index];
         if (page.allocation != 0) {
@@ -1710,6 +1714,28 @@ extern "C" ddo_vmm_status ddo_vmm_model_arena_fault_range(
             release_temporary_primary_context(arena->device_ordinal, temporary_primary_context);
             return guard_status;
         }
+#ifdef DDO_VMM_NATIVE_SPAN_POOL
+        // WDDM local-budget ceiling: before a weight page would exceed the
+        // local budget, release completed idle Torch backing once per range
+        // (query only, no waits). The page is then created regardless: the
+        // ceiling never refuses a weight page.
+        if (arena->backing_kind == DDO_VMM_BACKING_DEVICE && !ceiling_relief_used
+            && ddo_vmm_detail::local_ceiling_arena_over_budget(arena->device_ordinal, arena->page_size)) {
+            ceiling_relief_used = true;
+            CUcontext current = nullptr;
+            if (!checked(cuCtxGetCurrent(&current), "cuCtxGetCurrent before arena ceiling relief")) {
+                release_temporary_primary_context(arena->device_ordinal, temporary_primary_context);
+                return DDO_VMM_CUDA_ERROR;
+            }
+            const auto relief = ddo_vmm_pool_release_for_arena(arena->device_ordinal,
+                reinterpret_cast<uintptr_t>(current), arena->page_size);
+            if (relief.status == ddo_vmm_detail::CompletedRelease::failed) {
+                last_error = "completed Torch backing release for the local budget ceiling failed";
+                release_temporary_primary_context(arena->device_ordinal, temporary_primary_context);
+                return DDO_VMM_CUDA_ERROR;
+            }
+        }
+#endif
         bool create_oom = false;
         const auto materialize_page = [&]() -> ddo_vmm_status {
             CUmemGenericAllocationHandle allocation = 0;

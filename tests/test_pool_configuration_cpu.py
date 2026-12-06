@@ -48,7 +48,8 @@ def install(monkeypatch, tmp_path):
                             {"segmented_auto": False, "growable_reserve_bytes": 0})
         return torch_allocator.install_pytorch_vmm_allocator(path, **kwargs)
 
-    for name in (torch_allocator.SEGMENTED_AUTO_ENVIRONMENT, torch_allocator.GROWABLE_RESERVE_ENVIRONMENT):
+    for name in (torch_allocator.SEGMENTED_AUTO_ENVIRONMENT, torch_allocator.GROWABLE_RESERVE_ENVIRONMENT,
+                 torch_allocator.LOCAL_BUDGET_CEILING_ENVIRONMENT, torch_allocator.LOCAL_BUDGET_RESERVE_ENVIRONMENT):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("DDO_SHOW_RECOVERY_WARNS", raising=False)
     run.calls = calls
@@ -62,7 +63,9 @@ def names(calls):
 def test_default_leaves_pool_unconfigured(install):
     assert install() == "allocator"
     assert names(install.calls) == ["pluggable", "install"]
-    assert torch_allocator.installed_pool_configuration() == {"segmented_auto": False, "growable_reserve_bytes": 0}
+    assert torch_allocator.installed_pool_configuration() == {
+        "segmented_auto": False, "growable_reserve_bytes": 0, "local_budget_ceiling_requested": "off",
+        "local_budget_ceiling": False, "local_budget_reserve_bytes": 0}
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -88,8 +91,9 @@ def test_explicit_configuration_runs_before_install_and_retains_library(install)
         ("install", ("allocator",)),
     ]
     assert torch_allocator._configured_library is not None
-    assert torch_allocator.installed_pool_configuration() == {
-        "segmented_auto": True, "growable_reserve_bytes": 8 * 1024**3}
+    configuration = torch_allocator.installed_pool_configuration()
+    assert configuration["segmented_auto"] is True and configuration["growable_reserve_bytes"] == 8 * 1024**3
+    assert configuration["local_budget_ceiling"] is False
 
 
 def test_bootstrap_environment_is_read_when_arguments_are_absent(install, monkeypatch):
@@ -145,3 +149,88 @@ def test_refused_native_configuration_does_not_install(install, export):
     assert "install" not in names(install.calls)
     assert torch_allocator._installed_allocator is None
     assert torch_allocator.installed_pool_configuration()["segmented_auto"] is False
+
+
+CEILING = "ddo_exp_configure_local_ceiling"
+
+
+def windows(monkeypatch, value=True):
+    monkeypatch.setattr(torch_allocator.sys, "platform", "win32" if value else "linux")
+
+
+def test_ceiling_auto_on_windows_is_configured_cold_with_default_reserve(install, monkeypatch):
+    windows(monkeypatch)
+    install(segmented_auto=True, growable_reserve_bytes=0, local_budget_ceiling="auto")
+    assert names(install.calls) == ["ddo_exp_segmented_configure_auto", CEILING, "pluggable", "install"]
+    assert install.calls[1] == (CEILING, (1, 256 * 1024**2))
+    configuration = torch_allocator.installed_pool_configuration()
+    assert configuration["local_budget_ceiling_requested"] == "auto"
+    assert configuration["local_budget_ceiling"] is True
+    assert configuration["local_budget_reserve_bytes"] == 256 * 1024**2
+
+
+def test_ceiling_auto_stays_off_on_linux_and_without_segmented_owners(install, monkeypatch):
+    windows(monkeypatch, False)
+    install(segmented_auto=True, growable_reserve_bytes=0, local_budget_ceiling="auto")
+    assert CEILING not in names(install.calls)
+    assert torch_allocator.installed_pool_configuration()["local_budget_ceiling"] is False
+    windows(monkeypatch)
+    install.calls.clear()
+    install(segmented_auto=False, local_budget_ceiling="auto")
+    assert CEILING not in names(install.calls)
+
+
+def test_ceiling_environment_is_read_when_arguments_are_absent(install, monkeypatch):
+    windows(monkeypatch)
+    monkeypatch.setenv(torch_allocator.SEGMENTED_AUTO_ENVIRONMENT, "1")
+    monkeypatch.setenv(torch_allocator.LOCAL_BUDGET_CEILING_ENVIRONMENT, "on")
+    monkeypatch.setenv(torch_allocator.LOCAL_BUDGET_RESERVE_ENVIRONMENT, "512")
+    install()
+    assert (CEILING, (1, 512 * 1024**2)) in install.calls
+
+
+def test_ceiling_off_never_calls_the_export(install, monkeypatch):
+    windows(monkeypatch)
+    install(segmented_auto=True, local_budget_ceiling="off")
+    assert CEILING not in names(install.calls)
+
+
+def test_ceiling_auto_tolerates_a_binary_without_it(install, monkeypatch):
+    windows(monkeypatch)
+    install(Library(install.calls, missing=[CEILING]), segmented_auto=True, local_budget_ceiling="auto")
+    assert names(install.calls)[-2:] == ["pluggable", "install"]
+    assert torch_allocator.installed_pool_configuration()["local_budget_ceiling"] is False
+    install.calls.clear()
+    install(Library(install.calls, statuses={CEILING: 3}), segmented_auto=True, local_budget_ceiling="auto")
+    assert torch_allocator.installed_pool_configuration()["local_budget_ceiling"] is False
+
+
+@pytest.mark.parametrize("library_kwargs, message", [
+    (dict(missing=[CEILING]), "does not export"),
+    (dict(statuses={CEILING: 3}), "refused"),
+    (dict(statuses={CEILING: 1}), "refused"),
+])
+def test_ceiling_on_is_never_silently_ignored(install, monkeypatch, library_kwargs, message):
+    windows(monkeypatch)
+    with pytest.raises(torch_allocator.TorchAllocatorInstallError, match=message):
+        install(Library(install.calls, **library_kwargs), segmented_auto=True, local_budget_ceiling="on")
+    assert "install" not in names(install.calls)
+
+
+@pytest.mark.parametrize("platform, kwargs, message", [
+    (True, dict(segmented_auto=True, local_budget_ceiling="maybe"), "must be one of"),
+    (True, dict(segmented_auto=True, local_budget_ceiling="on", local_budget_reserve_mib=-1), "within"),
+    (True, dict(segmented_auto=True, local_budget_ceiling="on", local_budget_reserve_mib=4097), "within"),
+    (True, dict(segmented_auto=False, local_budget_ceiling="on"), "requires automatic segmented"),
+    (False, dict(segmented_auto=True, local_budget_ceiling="on"), "Windows WDDM policy"),
+])
+def test_invalid_ceiling_configuration_is_refused_before_loading(install, monkeypatch, platform, kwargs, message):
+    windows(monkeypatch, platform)
+    with pytest.raises(torch_allocator.TorchAllocatorInstallError, match=message):
+        install(**kwargs)
+    assert install.calls == []
+
+
+def test_ceiling_stats_unavailable_is_none_not_zero(monkeypatch):
+    monkeypatch.setattr(torch_allocator, "_configured_library", None)
+    assert torch_allocator.local_budget_ceiling_stats() is None

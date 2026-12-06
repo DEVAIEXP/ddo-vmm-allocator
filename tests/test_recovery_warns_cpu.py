@@ -74,8 +74,11 @@ target_include_directories(notification_contract PRIVATE "{(root / 'native/inclu
 def test_quiet_mode_preserves_capacity_receipt_and_final_failure_text():
     source = (Path(__file__).parents[1] / "native/src/ddo_vmm_torch_pool.cpp").read_text()
     receipt = source.index("last_capacity_report = r; capacity_report_recorded = true")
-    quiet_guard = source.index("if (!show_capacity_report(r.termination == term_satisfied)) return;")
+    quiet_guard = source.index("if (!show_capacity_report(r.termination == term_satisfied || deferred)) return;")
     details = source.index('std::fprintf(stderr, "DDO segmented capacity transaction:')
     assert receipt < quiet_guard < details
     assert "DDO allocation recovery: status=failed" in source
+    # A local-budget ceiling refusal that released nothing is deferred to the
+    # Driver, not reported as a failure (see ddo_vmm_local_ceiling.h).
+    assert "DDO allocation recovery: status=deferred" in source
     assert 'if (show_recovery_warnings()) std::fprintf(stderr, "DDO segmented materialization refusal:' in source

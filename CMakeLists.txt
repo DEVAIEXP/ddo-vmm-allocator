@@ -215,7 +215,7 @@ if(DDO_VMM_BUILD_PROBES)
         add_test(NAME ddo_vmm_segmented_storage_cpu COMMAND ddo_vmm_segmented_storage_cpu)
         # Segmented pool contracts: the real pool source with in-process Driver
         # doubles; CUDA headers only, never a GPU library, context or device.
-        foreach(contract growable composition retention timing transaction status inherited)
+        foreach(contract growable composition retention timing transaction status inherited ceiling)
             add_executable(ddo_vmm_${contract}_cpu native/tests/contracts/${contract}_cpu.cpp)
             target_compile_features(ddo_vmm_${contract}_cpu PRIVATE cxx_std_20)
             target_include_directories(ddo_vmm_${contract}_cpu PRIVATE

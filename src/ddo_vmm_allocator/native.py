@@ -139,6 +139,26 @@ class NativeVmmLibrary:
                          "footprint_reuse_excess_bytes", "footprint_allocation_count"),
                         (requested, minimum, mapped, padding, excess, count)))
 
+    def local_budget_ceiling_stats(self) -> dict[str, int]:
+        """WDDM local-budget ceiling counters (process lifetime); empty when unavailable.
+
+        Keys are prefixed ``local_budget_ceiling_``: ``enabled``,
+        ``reserve_bytes``, ``refusals`` (pool creations refused above the
+        budget), ``soft_retries`` (requests handed to the Driver after a refusal
+        released nothing), ``unobserved`` (decisions without a DXGI budget) and
+        ``arena_reliefs`` (weight pages that first released pool backing).
+        """
+        fn = getattr(self._library, "ddo_exp_local_ceiling_stats_v1", None)
+        if fn is None:
+            return {}
+        fn.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+        fn.restype = ctypes.c_int
+        values = (ctypes.c_uint64 * 6)()
+        if fn(values, len(values)) != 0:
+            return {}  # Unsupported build or platform: absent, not zero.
+        names = ("enabled", "reserve_bytes", "refusals", "soft_retries", "unobserved", "arena_reliefs")
+        return {f"local_budget_ceiling_{name}": int(value) for name, value in zip(names, values)}
+
     def torch_release_stats(self) -> dict[str, int | float]:
         """Optional process-lifetime host release counters; never invokes CUDA."""
         if self.torch_pool_stats():
@@ -1029,6 +1049,9 @@ class NativeModelArena:
         memory_stats = getattr(self._owner, "torch_memory_stats", None)
         if memory_stats is not None:
             result.update(memory_stats())
+        ceiling_stats = getattr(self._owner, "local_budget_ceiling_stats", None)
+        if ceiling_stats is not None:
+            result.update(ceiling_stats())
         return result
 
     def __init__(self, owner: NativeVmmLibrary, handle: ctypes.c_void_p, *, backing: str = "device") -> None:

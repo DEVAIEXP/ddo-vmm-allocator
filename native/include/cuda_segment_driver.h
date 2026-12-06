@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include "ddo_vmm_access_recovery.h"
+#include "ddo_vmm_local_ceiling.h"
 #include "ddo_vmm_recovery_warnings.h"
 #ifdef DDO_VMM_TIMING_COUNTERS
 #include "ddo_vmm_timing_counters.h"
@@ -87,6 +88,11 @@ public:
     int create(size_t bytes, Handle& handle) noexcept {
         handle = 0;
         if (const int error = identity_error()) return error;
+        // WDDM local-budget ceiling: an over-budget creation is refused like a
+        // Driver capacity refusal, without calling the Driver, so the pool's
+        // capacity transaction releases backing before its single retry.
+        if (ddo_vmm_detail::local_ceiling_refuses(device_, bytes))
+            return materialization_result("cuMemCreate (local budget ceiling)", CUDA_ERROR_OUT_OF_MEMORY, 0, bytes, 0);
         auto p = properties();
         const auto result = DDO_SEGMENT_TIMED(segment_create, bytes, cuMemCreate(&handle, bytes, &p, 0));
         return materialization_result("cuMemCreate", result, 0, bytes, handle);
