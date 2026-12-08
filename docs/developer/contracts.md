@@ -70,6 +70,30 @@ recreated bytes, unavailable observations, failures and three reserved zeros.
 Older artifacts without these optional exports report unavailable statistics and
 refuse explicit enablement. There is no activation eviction or codec dependency.
 
+## Segmented capacity transaction
+
+When the Driver refuses new backing for a segmented Torch-pool lease, the pool
+runs one capacity transaction for that request. Its target is the refused
+deficit plus a 64 MiB margin, rounded up to whole units: on a driver that does
+not oversubscribe (native Linux), part of the memory `cuMemGetInfo` reports as
+free cannot be obtained through `cuMemCreate`, so releasing exactly the deficit
+could leave the retry one unit short. Three tiers run in order until the target
+is met: completed dead units (event query only, never a wait), unpinned arena
+pages, then a bounded fence wait. The transaction then makes exactly one retry.
+Its termination keeps the deficit meaning (`no_release`, `partial_release`,
+`retry_refused`, `quota_consumed`).
+
+A failed transaction prints one placement line: the device free memory just
+before the retry and the refused lease next to the retry's lease (owner,
+offset, size, missing units, refused unit and status). It is always printed on
+failure; successful recoveries print it only with recovery warnings, and the
+per-call Driver `CUDA_ERROR_OUT_OF_MEMORY` line is likewise a recovery warning.
+
+A model-arena page refusal also releases the completed dead units of segmented
+owners in the same context, with the Tier 1 rule, up to the page plus the same
+margin. Whole-backing recovery skips segmented owners, so without this an arena
+page refusal released nothing and the module fell back to a temporary upload.
+
 ## WDDM local-budget ceiling
 
 `ddo_exp_configure_local_ceiling(enabled, reserve_bytes)` is a cold setting,
@@ -177,8 +201,7 @@ A component whose flat units all stay within the dominance bound keeps its exact
 flat assignment. The FP8 component route keeps `flat_list`. Component reports
 carry `execution_unit_geometry`, `split_units` and `split_parent_resident_bytes`.
 `GEOMETRY_VERSION` changes whenever assignment can change for an unchanged model,
-so measured budgets keyed on geometry can be told apart. Legacy Linear attachment
-keeps its own outermost-item units and is not changed by this geometry.
+so measured budgets keyed on geometry can be told apart.
 
 ## Units that run again within their block
 
