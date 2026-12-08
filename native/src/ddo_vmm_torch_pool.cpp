@@ -958,7 +958,11 @@ int trim_shared_units() {
 // entry; W3 owners = that snapshot; W4 arena evictions <= evictable pages
 // observed at Tier 2 entry; W5 waits only on the distinct fences of the fewest
 // pending units covering the remaining target. Busy
-// locks are counted and skipped, never waited on. Exactly one retry.
+// locks are counted and skipped, never waited on. One retry per round and at
+// most two rounds: a second round (same bounds, target = the retry
+// placement's missing units + margin, that lease range protected) runs only
+// when the first round released the deficit and its retry was refused at a
+// different placement. Tier counters describe the last round.
 template<class Retry>
 void* run_capacity_transaction(int device, CUcontext context, cudaStream_t stream,
         size_t bytes, Retry retry) {
@@ -986,6 +990,8 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
         return cuMemGetInfo(&free_bytes, &total_bytes) == CUDA_SUCCESS ? free_bytes : unobserved;
     };
     uint64_t free_retry = unobserved, target_bytes = unobserved;
+    int round = 0; // Release rounds run (at most two).
+    size_t first_round_released = 0;
     struct RetryPlacement {
         bool observed = false, same_owner = false;
         uint64_t offset = unobserved, size = unobserved, missing = unobserved, unit_index = unobserved,
@@ -998,12 +1004,13 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
             const auto& p = retry_placement;
             std::fprintf(stderr, "DDO segmented capacity placement: target=%llu free_before_retry=%llu refused_shared=%d refused_offset=%llu refused_size=%llu refused_missing=%llu"
                 " refused_unit=%llu retry_refused=%d retry_same_owner=%d retry_offset=%llu retry_size=%llu"
-                " retry_missing=%llu retry_unit=%llu retry_operation=%llu retry_status=%llu (unobserved=%llu)\n",
+                " retry_missing=%llu retry_unit=%llu retry_operation=%llu retry_status=%llu rounds=%d first_round_released=%llu"
+                " (unobserved=%llu)\n",
                 v(target_bytes), v(free_retry), refused.owner->shared ? 1 : 0,
                 v(refused.lease_offset), v(refused.lease_size), v(refused.refusal.missing),
                 v(refused.refusal.unit == SIZE_MAX ? unobserved : refused.refusal.unit),
                 p.observed ? 1 : 0, p.same_owner ? 1 : 0, v(p.offset), v(p.size), v(p.missing), v(p.unit_index),
-                v(p.operation), v(p.status), v(unobserved));
+                v(p.operation), v(p.status), round, v(first_round_released), v(unobserved));
             std::fflush(stderr);
         }
 #ifdef DDO_VMM_TIMING_COUNTERS
@@ -1019,13 +1026,22 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
     const size_t target = margin_units > (SIZE_MAX - deficit) / unit ? SIZE_MAX
         : deficit + static_cast<size_t>(margin_units) * unit;
     target_bytes = target;
-    size_t released = 0;
+    // released counts the current round; the first round's total is kept for
+    // the deficit-meaning termination and the placement report.
+    size_t released = 0, round_target = target;
+    std::shared_ptr<Backing> excluded_owner = refused.owner;
+    size_t excluded_offset = refused.lease_offset, excluded_size = refused.lease_size;
     auto excluded = [&](const std::shared_ptr<Backing>& owner, size_t offset) {
-        return owner == refused.owner && offset < refused.lease_offset + refused.lease_size
-            && offset + unit > refused.lease_offset;
+        return owner == excluded_owner && offset < excluded_offset + excluded_size
+            && offset + unit > excluded_offset;
     };
     struct Candidate { std::shared_ptr<Backing> owner; size_t index; };
     std::vector<Candidate> pending;
+    // At most two rounds. The second runs only when the first released the
+    // deficit and its retry was refused at a different placement; it is sized
+    // from that placement's missing units and keeps the same tier bounds.
+    for (;;) {
+    ++round; released = 0; pending.clear();
     // Tier 1: completed dead units of every snapshotted owner (no waits).
     std::vector<std::shared_ptr<Backing>> owners;
     size_t snapshot_pages = 0;
@@ -1047,14 +1063,14 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
         r.t1_owners_busy = r.t1_scanned = r.t1_released = r.t1_pending = 0;
         r.t1_live = r.t1_quarantined = r.t1_discarded = r.t1_excluded = 0;
         for (const auto& owner : owners) {
-            if (released >= target) break;
+            if (released >= round_target) break;
             std::unique_lock lock(pool_mutex, std::try_to_lock);
             if (!lock || owner->retiring) { ++r.t1_owners_busy; continue; }
             if (reap_segmented(*owner)) { lock.unlock(); return finish(term_completion_error); } // Retained by reap.
             if (owner->segmented->unit_bytes() != unit) continue;
             owner->retiring = true;
             const size_t pages = owner->segmented->page_count();
-            for (size_t i = 0; i < pages && released < target; ++i) {
+            for (size_t i = 0; i < pages && released < round_target; ++i) {
                 ++r.t1_scanned;
                 const size_t offset = i * unit;
                 if (excluded(owner, offset)) { ++r.t1_excluded; continue; }
@@ -1079,11 +1095,11 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
     tier_done(TimingOp::transaction_tier1);
 #endif
     // Tier 2: unpinned model-arena pages only, through the pressure lock order.
-    if (released < target) {
+    if (released < round_target) {
         const auto count = pressure_count_arena_pages(device);
         r.t2_evictable = count.evictable_pages; r.t2_busy_arenas = count.busy_arenas;
         r.t2_evictions = 0; r.t2_bytes = 0; r.t2_status = 1;
-        while (released < target && r.t2_evictions < count.evictable_pages) {
+        while (released < round_target && r.t2_evictions < count.evictable_pages) {
             const auto eviction = pressure_evict_arena_page(device);
             r.t2_busy_arenas = std::max<uint64_t>(r.t2_busy_arenas, eviction.busy_arenas);
             if (eviction.outcome == ArenaEviction::failed) { r.t2_status = 2; return finish(term_driver_error); }
@@ -1096,12 +1112,12 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
 #endif
     // Tier 3 (bounded completion wait): only selected pending units.
     // t3_status: 1 ran, 2 capture active, 3 wait failed, 4 capture unobserved, 5 pool busy.
-    if (released < target && !pending.empty()) {
+    if (released < round_target && !pending.empty()) {
         CUstreamCaptureStatus capture = CU_STREAM_CAPTURE_STATUS_NONE;
         if (cuStreamIsCapturing(reinterpret_cast<CUstream>(stream), &capture) != CUDA_SUCCESS) r.t3_status = 4;
         else if (capture != CU_STREAM_CAPTURE_STATUS_NONE) r.t3_status = 2;
         else {
-            const size_t needed = (target - released + unit - 1) / unit;
+            const size_t needed = (round_target - released + unit - 1) / unit;
             if (pending.size() > needed) pending.resize(needed);
             struct Wait { std::shared_ptr<Backing> owner; SpanFenceOwner fence; };
             std::vector<Wait> waits;
@@ -1138,7 +1154,7 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
                     }
                 }
                 for (const auto& candidate : pending) {
-                    if (released >= target) break;
+                    if (released >= round_target) break;
                     std::unique_lock lock(pool_mutex, std::try_to_lock);
                     if (!lock || candidate.owner->retiring) continue;
                     candidate.owner->retiring = true;
@@ -1157,7 +1173,9 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
 #ifdef DDO_VMM_TIMING_COUNTERS
     tier_done(TimingOp::transaction_tier3);
 #endif
-    if (!released) return finish(term_no_release);
+    // A second round that releases nothing keeps the first round's meaning.
+    if (!released) return finish(round == 1 ? term_no_release : term_retry_refused);
+    if (round == 1) first_round_released = released;
 #ifdef DDO_VMM_TIMING_COUNTERS
     TimingScope retry_timing(TimingOp::transaction_retry, bytes);
 #endif
@@ -1169,6 +1187,7 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
     if (pointer) { r.retry_status = 1; return finish(term_satisfied, pointer); }
     r.retry_status = 2;
     const bool capacity = pending_capacity_refusal.pending;
+    bool moved = false;
     if (capacity) {
         const auto& retry_refusal = pending_capacity_refusal;
         retry_placement.observed = true;
@@ -1178,13 +1197,30 @@ void* run_capacity_transaction(int device, CUcontext context, cudaStream_t strea
         if (retry_refusal.refusal.unit != SIZE_MAX) retry_placement.unit_index = retry_refusal.refusal.unit;
         retry_placement.operation = static_cast<uint64_t>(retry_refusal.refusal.operation);
         retry_placement.status = status_value(retry_refusal.refusal.status);
+        moved = retry_refusal.owner != excluded_owner || retry_refusal.lease_offset != excluded_offset;
+    }
+    // Second round: the first released the deficit, yet the retry was refused at
+    // a different placement. Size it from that placement's missing units (plus
+    // the margin) and protect that lease range instead of the first one.
+    if (round == 1 && capacity && !retry_rollback_retained && released >= deficit && moved
+            && pending_capacity_refusal.owner && pending_capacity_refusal.owner->segmented
+            && pending_capacity_refusal.owner->segmented->unit_bytes() == unit
+            && pending_capacity_refusal.refusal.missing
+            && pending_capacity_refusal.refusal.missing <= (SIZE_MAX / unit) - margin_units) {
+        excluded_owner = pending_capacity_refusal.owner;
+        excluded_offset = pending_capacity_refusal.lease_offset;
+        excluded_size = pending_capacity_refusal.lease_size;
+        round_target = (pending_capacity_refusal.refusal.missing + static_cast<size_t>(margin_units)) * unit;
+        pending_capacity_refusal = {};
+        continue;
     }
     pending_capacity_refusal = {};
     if (retry_rollback_retained) return finish(term_rollback_retained);
     if (!capacity) return finish(term_driver_error);
     // Termination keeps its deficit meaning: retry_refused once the deficit itself
     // was released, even when the margin could not be fully covered.
-    return finish(released >= deficit ? term_retry_refused : term_partial_release);
+    return finish(first_round_released >= deficit ? term_retry_refused : term_partial_release);
+    }
 }
 #endif
 }

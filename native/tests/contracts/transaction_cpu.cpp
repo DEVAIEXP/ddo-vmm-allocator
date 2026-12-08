@@ -290,6 +290,17 @@ int main(int argc, char** argv) {
         native_observer = {}; closed();
         std::cout << "PASS Tier 2 arena pages, W4 and one retry\n";
 
+        // Second round. Same placement: the deficit was released and the retry is
+        // refused at the same lease, so there is no second round (one retry only).
+        reset(); enable(); arena_pages = 10;
+        native_fault = "create"; native_error = oom; native_fault_remaining = SIZE_MAX;
+        check(!allocate(4 * fixture_page), "same placement: persistent refusal");
+        auto rs = refusal_record();
+        check(native_creates == 2 && rs[f_retry] == 2 && rs[f_termination] == term_retry_refused
+              && rs[f_t2_evictions] == 4, "same placement: deficit released, exactly one retry");
+        clean_rollback_owner(backings[0]); native_fault.clear(); closed();
+        std::cout << "PASS same placement keeps one retry\n";
+
         // Tier 3: bounded fence wait on selected pending units only (W5).
         reset(); enable();
         { auto whole = allocate(6 * fixture_page); retire(whole); }
