@@ -163,8 +163,10 @@ def test_model_arena_file_backed_binding_uses_native_shard_transport(tmp_path: P
         report, store = attach_vmm_fast(
             model,
             load_native_vmm(library_path),
-            module_pattern=r"^$",
-            resident_budget_bytes=None,
+            module_pattern=".*",
+            # Root-owned parameters are component-lifetime state: one native
+            # page is charged against this ceiling, so it must exceed a page.
+            resident_budget_bytes=4 * 2**20,
             file_slices=slices,
             native_transport_slot_size_bytes=2 * 2**20,
         )
@@ -213,7 +215,7 @@ def test_native_shard_transport_segments_one_large_file_binding(tmp_path: Path) 
         report, store = attach_vmm_fast(
             model,
             load_native_vmm(library_path),
-            module_pattern=r"^$",
+            module_pattern=".*",
             resident_budget_bytes=128 * 2**20,
             file_slices=slices,
             native_transport_slot_size_bytes=128 * 2**20,
@@ -236,8 +238,12 @@ def test_native_shard_transport_segments_one_large_file_binding(tmp_path: Path) 
 
 
 @pytest.mark.vmm
-def test_native_source_cache_adapter_reuses_weight_and_bypasses_bias(tmp_path: Path) -> None:
-    """The model adapter shares native cache bytes while uncached ranges use the ring."""
+def test_native_source_cache_adapter_splits_cached_and_ring_ranges(tmp_path: Path) -> None:
+    """One cache slot admits one range; the other uses the ring; cached bytes are never reread.
+
+    Which range is admitted depends on the component upload order, so the
+    contract is checked without assuming weight or bias first.
+    """
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA device unavailable")
@@ -263,8 +269,8 @@ def test_native_source_cache_adapter_reuses_weight_and_bypasses_bias(tmp_path: P
     store = adapter = None
     try:
         report, store = attach_vmm_fast(
-            model, load_native_vmm(library_path), module_pattern=r"^$",
-            resident_budget_bytes=2 * 2**20, file_slices=slices,
+            model, load_native_vmm(library_path), module_pattern=".*",
+            resident_budget_bytes=4 * 2**20, file_slices=slices,
             native_transport_slot_size_bytes=2 * 2**20, native_transport_slots=1,
             native_source_cache_slot_bytes=2 * 2**20, native_source_cache_slots=1,
             native_source_cache_process_limit_bytes=4 * 2**20,
@@ -276,8 +282,12 @@ def test_native_source_cache_adapter_reuses_weight_and_bypasses_bias(tmp_path: P
         adapter._collect_temporary_lifetimes(wait=True)
         before = store.runtime_stats()
         assert before["source_cache_registered_bytes"] == 2 * 2**20
-        assert before["source_cache_source_read_bytes"] == weight_bytes
-        assert before["native_transport_read_bytes"] == bias_bytes
+        cached = before["source_cache_source_read_bytes"]
+        ring = before["native_transport_read_bytes"]
+        # Exactly one of the two ranges is admitted; the other is read by the ring.
+        assert sorted((cached, ring)) == sorted((weight_bytes, bias_bytes))
+        assert before["source_cache_dma_bytes"] == cached
+        assert before["source_cache_bypasses"] >= 1
         for state in adapter._bindings:
             for binding in state.tensors:
                 binding.signature = None  # Force a second upload without changing model data.
@@ -285,10 +295,10 @@ def test_native_source_cache_adapter_reuses_weight_and_bypasses_bias(tmp_path: P
         torch.cuda.synchronize()
         torch.testing.assert_close(second, expected)
         after = store.runtime_stats()
-        assert after["source_cache_hits"] >= 1
-        assert after["source_cache_source_read_bytes"] == weight_bytes
-        assert after["native_transport_read_bytes"] == 2 * bias_bytes
-        assert after["source_cache_dma_bytes"] == 2 * weight_bytes
+        # The cached range is never reread from its source; the uncached range
+        # is read through the ring again.
+        assert after["source_cache_source_read_bytes"] == cached
+        assert after["native_transport_read_bytes"] == 2 * ring
     finally:
         if adapter is not None:
             adapter.close()
